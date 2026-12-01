@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, Optional, Protocol, TypeVar, cast
+from typing import Any, Literal, Optional, Protocol, TypeVar, cast
 
 from app.application.database import AsyncDatabaseExecutor
 from app.schemas.common import JsonData
@@ -245,6 +245,10 @@ class ApiRuntimeConfig:
     :param app_domain: 域名 格式；https://movie-pilot.org
     :param nginx_port: 前端监听端口
     :param passkey_require_uv: PassKey 是否强制用户验证（生物识别等）
+    :param passkey_native_ios_origin: iOS 原生 Passkey 的受信任 WebAuthn Origin 列表
+    :param passkey_native_android_origin: Android 原生 Passkey 的签名证书 Origin 列表
+    :param passkey_native_harmony_origin: HarmonyOS 原生 Passkey 的受信任 WebAuthn Origin 列表
+    :param passkey_native_instance_urls: 管理员额外声明的原生 Passkey 实例入口
     """
 
     access_token_expire_minutes: int
@@ -273,6 +277,10 @@ class ApiRuntimeConfig:
     app_domain: str | None = None
     nginx_port: int = 3000
     passkey_require_uv: bool = True
+    passkey_native_ios_origin: str = "https://movie-pilot.org"
+    passkey_native_android_origin: str = ""
+    passkey_native_harmony_origin: str = ""
+    passkey_native_instance_urls: str = ""
 
     def rename_format(self, media_type: MediaType) -> str:
         """
@@ -384,15 +392,18 @@ class ChainRuntimeConfig:
     :param scrap_4k_background: 是否获取 Fanart 提供的 4K 背景图
     :param lyrics_batch_timeout: 单次音乐刮削批次用于在线歌词查询的总预算（秒）
     :param music_metadata_to_simplified: 是否将识别到的音乐标题、艺术家、专辑等标准元数据转换为简体中文
+    :param music_artist_canonical_name: 是否在音乐整理前按 MusicBrainz 规范艺名统一艺术家和专辑艺人
+    :param music_artist_name_fallback: 非汉字、非拉丁 MusicBrainz 规范名的别名显示策略
     :param music_lyrics_to_simplified: 是否将写入 LRC/TXT 的歌词正文转为简体中文；保留时间轴、LRC 标签和来源 Lyricsfile
     :param music_cue_enable: 是否读取关联 CUE；已分轨音频可关闭以忽略错误索引，整轨专辑应保持开启
+    :param music_track_match: 自动整理音乐专辑时的曲目对齐方式，支持 strict、fallback_ignore_duration 和 ignore_duration
     :param music_release_region_priority: MusicBrainz 发行地区优先级，按 ISO 3166-1 两位代码从高到低排列
     :param music_release_script_priority: MusicBrainz 发行文字字形优先级，按 ISO 15924 四位代码从高到低排列
     :param recognize_plugin_first: 优先使用辅助识别
     :param ai_agent_enable: 是否启用 AI 智能体
     :param ai_agent_global: 是否由 AI 智能体统一接管消息处理
     :param ai_agent_retry_transfer: AI智能体自动重试整理失败记录开关
-    :param llm_provider: LLM提供商（支持内置 provider，以及从 models.dev 动态补充的平台）
+    :param llm_provider: LLM提供商（支持内置主流厂商及通用 OpenAI / Anthropic 兼容入口）
     :param llm_model: LLM模型名称
     :param search_resource_pages: 搜索资源获取页数
     :param ai_recommend_enabled: 是否启用AI推荐
@@ -416,6 +427,7 @@ class ChainRuntimeConfig:
     :param television_subscribe_url: 电视剧订阅页面地址，未配置时为 None
     :param music_subscribe_url: 音乐订阅页面地址，未配置时为 None
     :param user_agent: 站点及外部服务请求使用的默认 User-Agent
+    :param site_user_agent: 站点选项配置的通用站点默认 User-Agent，未配置时为 None
     :param normal_user_agent: 模拟普通浏览器请求使用的 User-Agent
     :param proxy: 供 requests 兼容客户端使用的协议到代理地址映射，None 表示不配置代理
     :param proxy_server: 供浏览器使用的代理连接参数，None 表示不配置代理
@@ -477,8 +489,11 @@ class ChainRuntimeConfig:
     scrap_4k_background: bool = True
     lyrics_batch_timeout: int = 120
     music_metadata_to_simplified: bool = True
+    music_artist_canonical_name: bool = False
+    music_artist_name_fallback: Literal["none", "zh_then_latin", "latin_then_zh"] = "zh_then_latin"
     music_lyrics_to_simplified: bool = False
     music_cue_enable: bool = True
+    music_track_match: Literal["strict", "fallback_ignore_duration", "ignore_duration"] = "strict"
     music_release_region_priority: tuple[str, ...] = ()
     music_release_script_priority: tuple[str, ...] = ()
     recognize_plugin_first: bool = False
@@ -509,6 +524,7 @@ class ChainRuntimeConfig:
     television_subscribe_url: Optional[str] = None
     music_subscribe_url: Optional[str] = None
     user_agent: str = ""
+    site_user_agent: Optional[str] = None
     normal_user_agent: str = ""
     proxy: Any = None
     proxy_server: Any = None

@@ -227,7 +227,7 @@
       "source_file": "app/runtime/config.py"
     },
     "BANGUMI_IMAGE_DOMAIN": {
-      "description": "Bangumi图片代理地址，留空时由后端代理端点直接拉取原始图片",
+      "description": "Bangumi图片代理地址，非空时把响应里的官方图片域名替换为该地址，留空则由后端代理端点直接拉取原始图片",
       "group": "bangumi",
       "source_file": "app/runtime/config.py"
     },
@@ -767,7 +767,7 @@
       "source_file": "app/runtime/config.py"
     },
     "LLM_PROVIDER": {
-      "description": "LLM提供商（支持内置 provider，以及从 models.dev 动态补充的平台）",
+      "description": "LLM提供商（支持内置主流厂商及通用 OpenAI / Anthropic 兼容入口）",
       "group": "ai_agent",
       "source_file": "app/runtime/config.py"
     },
@@ -941,6 +941,16 @@
       "group": "services",
       "source_file": "app/runtime/config.py"
     },
+    "MUSIC_ARTIST_CANONICAL_NAME": {
+      "description": "是否在音乐整理前按 MusicBrainz 规范艺名统一艺术家和专辑艺术家",
+      "group": "music",
+      "source_file": "app/runtime/config.py"
+    },
+    "MUSIC_ARTIST_NAME_FALLBACK": {
+      "description": "MusicBrainz 规范名为非汉字、非拉丁文字时的别名显示策略：zh_then_latin先中文、latin_then_zh先拉丁、none保留规范名",
+      "group": "music",
+      "source_file": "app/runtime/config.py"
+    },
     "MUSIC_COVER_FILE_PATTERNS": {
       "description": "同目录音乐封面匹配规则，按顺序选择，逗号分隔、大小写不敏感；留空禁用本地封面",
       "group": "music",
@@ -986,6 +996,11 @@
       "group": "transfer",
       "source_file": "app/runtime/config.py"
     },
+    "MUSIC_TRACK_MATCH": {
+      "description": "自动整理音乐专辑时的曲目对齐方式：strict 严格校验、fallback_ignore_duration 严格校验失败时回落忽略时长、ignore_duration 忽略时长校验",
+      "group": "music",
+      "source_file": "app/runtime/config.py"
+    },
     "NGINX_PORT": {
       "description": "前端监听端口",
       "group": "application",
@@ -1014,6 +1029,26 @@
     "PACKAGE_CACHE_ROOT": {
       "description": "pip/uv 包下载缓存根目录，留空时使用配置目录下的 .cache",
       "group": "cache",
+      "source_file": "app/runtime/config.py"
+    },
+    "PASSKEY_NATIVE_ANDROID_ORIGIN": {
+      "description": "原生 Passkey Android 客户端允许的 android:apk-key-hash Origin；逗号分隔用于签名身份轮换",
+      "group": "security",
+      "source_file": "app/runtime/config.py"
+    },
+    "PASSKEY_NATIVE_HARMONY_ORIGIN": {
+      "description": "原生 Passkey HarmonyOS 客户端允许的 WebAuthn Origin；逗号分隔用于签名身份轮换",
+      "group": "security",
+      "source_file": "app/runtime/config.py"
+    },
+    "PASSKEY_NATIVE_INSTANCE_URLS": {
+      "description": "原生 Passkey 允许的实例入口，逗号分隔；APP_DOMAIN 自动加入，额外填写内网地址或反代子路径",
+      "group": "security",
+      "source_file": "app/runtime/config.py"
+    },
+    "PASSKEY_NATIVE_IOS_ORIGIN": {
+      "description": "原生 Passkey iOS 客户端允许的 WebAuthn Origin；逗号分隔用于签名身份轮换",
+      "group": "security",
       "source_file": "app/runtime/config.py"
     },
     "PASSKEY_REQUIRE_UV": {
@@ -1203,6 +1238,11 @@
     },
     "SITE_MESSAGE": {
       "description": "读取和发送站点消息",
+      "group": "sites",
+      "source_file": "app/runtime/config.py"
+    },
+    "SITE_USER_AGENT": {
+      "description": "站点默认User-Agent，站点未单独配置时使用；留空则使用全局默认User-Agent",
       "group": "sites",
       "source_file": "app/runtime/config.py"
     },
@@ -1433,6 +1473,16 @@
       "enum_name": "Customization",
       "source_file": "app/schemas/types.py"
     },
+    "DanmakuBindings": {
+      "description": "媒体条目与弹幕剧集的手动纠偏绑定与时间偏移映射",
+      "enum_name": "DanmakuBindings",
+      "source_file": "app/schemas/types.py"
+    },
+    "DanmakuConfig": {
+      "description": "自定义弹弹play 兼容弹幕服务配置与缓存策略；包含加密上游凭据，不向普通用户下发",
+      "enum_name": "DanmakuConfig",
+      "source_file": "app/schemas/types.py"
+    },
     "DefaultMovieSubscribeConfig": {
       "description": "默认电影订阅规则",
       "enum_name": "DefaultMovieSubscribeConfig",
@@ -1486,6 +1536,11 @@
     "MediaRecognizeShareCount": {
       "description": "共享媒体识别成功次数",
       "enum_name": "MediaRecognizeShareCount",
+      "source_file": "app/schemas/types.py"
+    },
+    "MediaServerUserCredentials": {
+      "description": "用户级媒体服务器播放与会话同步的内部加密凭据；按用户名与服务器名隔离，不向客户端下发",
+      "enum_name": "MediaServerUserCredentials",
       "source_file": "app/schemas/types.py"
     },
     "MediaServers": {

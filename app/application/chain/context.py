@@ -16,12 +16,14 @@ from app.runtime.stop import StopState, runtime_stop_state
 if TYPE_CHECKING:
     from app.application.classification.execution import ClassificationExecutionPort
     from app.application.download.failures import DownloadFailureRepository
+    from app.application.download.pending import DownloadPendingRepository
     from app.application.history import (
         DownloadHistoryRepository,
         TransferHistoryRepository,
     )
     from app.application.mediaserver import MediaServerRepository
     from app.application.messaging.message import MessageHelper, MessageQueueManager
+    from app.application.music.artistnames import MusicArtistAliasRepository
     from app.application.rules import SyncRuleGroupMutationService
     from app.application.security.user import ChainUserRepository
     from app.application.site.contract import SiteRepository
@@ -56,6 +58,7 @@ class ChainRuntimeContext:
     :param plugin_manager: 宿主插件管理器，用于兼容门面查询
     :param event_manager: 进程内事件发布和处理管理器
     :param message_oper: 消息历史持久化操作入口
+    :param music_artist_alias_repository: MusicBrainz 艺人规范名和别名映射仓储；None 表示未装配
     :param message_helper: 消息渲染和发送应用服务
     :param file_cache: 链层同步文件缓存入口
     :param async_file_cache: 链层异步文件缓存入口
@@ -76,6 +79,7 @@ class ChainRuntimeContext:
     :param transfer_execution_repository: 持久整理任务认领、检查点与结算仓储
     :param media_server_repository: 媒体服务器同步数据读取仓储
     :param download_failure_repository: 下载失败冷却状态仓储
+    :param download_pending_repository: 下载已受理待确认状态仓储；None 表示未装配
     :param user_repository: 链层读取本地用户归属和权限的仓储
     :param subscription_activity: 订阅活动记录服务；None 表示未装配
     :param classification_service: 完整媒体结果分类执行服务；None 表示未装配
@@ -117,6 +121,7 @@ class ChainRuntimeContext:
     media_server_repository: MediaServerRepository
     download_failure_repository: DownloadFailureRepository
     user_repository: ChainUserRepository
+    music_artist_alias_repository: Optional[MusicArtistAliasRepository] = None
     subscription_activity: Optional[SubscriptionActivityService] = None
     classification_service: Optional[ClassificationExecutionPort] = None
     subscription_search_repository: Optional[SubscriptionSearchRepository] = None
@@ -128,6 +133,7 @@ class ChainRuntimeContext:
     configuration_provider: Optional[Callable[[], ChainRuntimeConfig]] = None
     stop_state: StopState = field(default_factory=lambda: runtime_stop_state)
     system_service: Optional[SystemService] = None
+    download_pending_repository: Optional[DownloadPendingRepository] = None
 
 
 def _unconfigured_chain_runtime_context() -> ChainRuntimeContext:

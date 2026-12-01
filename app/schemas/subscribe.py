@@ -36,14 +36,16 @@ class SubscriptionActivityPage(BaseModel):
 
     items: List[SubscriptionActivityEvent] = Field(default_factory=list, description="当前页条目列表")
     next_cursor: Optional[str] = Field(default=None, description="下一页查询游标，为空时没有后续记录")
+    supports_date_filter: bool = Field(default=True, description="是否支持按起始时间和截止时间精确筛选日期")
 
 
 def compute_subscribe_completed_episode(subscribe: "Subscribe") -> Optional[int]:
     """
     计算订阅"已完成"集数派生值，仅用于响应填充，不入库。
 
-    普通电视剧按 ``total_episode - lack_episode`` 计算；分集洗版按订阅目标范围内
-    priority==100 的分集数量计算；全集洗版按整包准入基线是否达到 100 计算。
+    以全季总集数为分母，起始集之前的集数视为无需下载并计入已完成：普通电视剧按
+    ``total_episode - lack_episode`` 计算；分集洗版与全集洗版在起始集前的逻辑完成集数基础上，
+    分别叠加订阅目标范围内 ``priority == 100`` 的分集数量，或整包准入基线达到 100 时的目标集数。
 
     :param subscribe: 需要计算进度的订阅快照
     :return: 已完成集数；不是电视剧或没有总集数时返回 None
@@ -155,6 +157,8 @@ class SubscriptionBatchStatus(BaseModel):
     download_counts: Dict[str, int] = Field(default_factory=dict, description="成功下载任务分类计数：submitted 总数、initial_submitted 首次订阅、upgrade_submitted 洗版（含混合整包）、full_upgrade_submitted 全集洗版子集；旧活动不推断来源")
     downloads: List[Dict[str, JsonData]] = Field(default_factory=list, description="成功下载的安全摘要，含 subscription_download 提交类型与全集洗版模式；最多 100 条")
     downloads_omitted: int = Field(default=0, description="因活动或批次明细上限省略的成功下载数量，计数不受此上限影响")
+    rejected_count: int = Field(default=0, description="匹配订阅作品但因质量、分辨率、特效、优先级或洗版规则被过滤拒绝的资源数量")
+    rejection_reasons: Dict[str, int] = Field(default_factory=dict, description="批次内被过滤拒绝资源的按原因汇总计数，用于区分站点无资源与规则过滤")
     skipped_count: int = Field(default=0, description="已跳过的订阅任务数量")
     current_subscription_id: Optional[int] = Field(default=None, description="正在处理的订阅标识")
     current_site_id: Optional[int] = Field(default=None, description="正在处理的站点标识")
@@ -309,7 +313,7 @@ class Subscribe(OptionalMediaIdentityMixin, BaseModel):
     @model_validator(mode="after")
     def _fill_completed_episode(self) -> "Subscribe":
         """
-        填充 ``completed_episode`` 派生字段。电视剧订阅按 best_version 分支计算，。
+        填充 ``completed_episode`` 派生字段。电视剧订阅按 best_version 分支计算，
         电影或缺少 total_episode 时保持 None。
         """
         if self.completed_episode is not None:

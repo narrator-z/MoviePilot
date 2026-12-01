@@ -1,6 +1,6 @@
 ---
 name: moviepilot-api
-version: 79
+version: 81
 description: >-
   Use this skill for MoviePilot product operations such as media search, torrent
   search, downloads, subscriptions, library checks, sites, storage, workflows,
@@ -66,6 +66,16 @@ allowed-api-operations: >-
 ---
 
 # MoviePilot API
+
+`torrent.cache.reidentify` releases that resource's automatic download-failure
+cooldown and invalid-link marker only after recognition and cache persistence
+succeed. It does not submit a download or bypass site limits or duplicate-task
+protection. Retry with `subscription.search` or an explicit download afterward;
+if cleanup fails, inspect the returned error before claiming retry is available.
+Smart subscription search ends a target's deep fallback when all collected
+eligible candidates are cooling, while retaining missing episodes. Read the
+terminal execution state, submitted count, and `error` summary for the reason and
+earliest retry time; do not interpret a completed search as a completed download.
 
 When a plugin mutation is busy or its outcome is unknown, inspect `plugin.runtime.status`
 before retrying. `active_operation` identifies the running plugin, operation, hook, and
@@ -141,8 +151,9 @@ the requested `save_path` applies. Existing tasks are not reclassified or moved.
 
 This file is intentionally kept as the routing and execution guide. Detailed
 operation contracts live in the linked category files under `api/`; load only
-the one category file needed for the selected operation. Do not load every
-category file by default.
+the one category file needed for the selected operation. The subscription
+activity REST route is documented in `api/subscription.md`, but it does not add
+an Agent or MCP operation. Do not load every category file by default.
 
 Never provide a URL, method, authentication header, API key, or access token.
 Never fall back to a retired tool name or `moviepilot tool` MCP command. If an
@@ -459,6 +470,11 @@ token exchange downloads retain their existing credential rules.
 
 ## Cross-Skill Routing
 
+For library browsing and season lists, `unplayed_count` only counts episodes already
+in the library and unwatched by the queried user within that series or season.
+Missing or unsupported counts remain unknown; never substitute `child_count`,
+library membership, or playback progress, or infer that the user has watched everything.
+
 Use `downloader-operation` for downloader instances, task inspection, and native
 task control. Use `mediaserver-operation` for libraries, items, playback
 sessions, scans, refreshes, and other native media-server capabilities.
@@ -483,3 +499,9 @@ New records returned by `download.history.list` may include `note.subscription_d
 Filling missing episodes remains an initial download even when quality upgrades are enabled.
 A pack containing both missing and previously downloaded episodes counts as an upgrade and retains both lists.
 Do not infer provenance from current subscription settings when an older history record has no marker.
+
+Manual watched-state changes in the native App use REST `POST /api/v1/mediaserver/played`
+with `server`, `item_id`, and boolean `played`. This requires the current user's valid
+Emby/Jellyfin/Plex binding and never falls back to an administrator. A successful
+unmark returns `success=true,data=false`; refresh authoritative item and parent
+counts afterward. This REST route does not add a gateway or provider action.

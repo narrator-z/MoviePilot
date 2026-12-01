@@ -301,6 +301,19 @@ class StorageBase(metaclass=ABCMeta):
         """
         pass
 
+    def supports_rename_move(self, source_path: Path, target_path: Path) -> bool:
+        """
+        判断两个存储内路径能否通过原生改名移动而不复制文件数据。
+
+        适配器只有确认两条路径位于同一原生改名范围时才返回 True；默认不启用该优化。
+
+        :param source_path: 存储内的源文件路径
+        :param target_path: 存储内的目标文件路径
+        :return: 能确认由原生改名完成移动时为 True
+        """
+        del source_path, target_path
+        return False
+
     @abstractmethod
     def rename(self, fileitem: _SchemaFileItem, name: str) -> bool:
         """
@@ -322,6 +335,26 @@ class StorageBase(metaclass=ABCMeta):
         :return: 本地可读路径；实现失败时可返回 None，本地存储可直接返回源路径
         """
         pass
+
+    def get_stream_url(self, fileitem: _SchemaFileItem) -> Optional[Tuple[str, dict[str, str]]]:
+        """
+        返回支持 HTTP Range 渐进流式播放的远端文件直链与可选上游请求头。
+
+        :param fileitem: 远端文件项
+        :return: ``(url, headers)`` 二元组；存储不支持 HTTP 直链流式读取时返回 None
+        """
+        _ = fileitem
+        return None
+
+    def open_file_stream(self, fileitem: _SchemaFileItem) -> Optional[Tuple[Any, int]]:
+        """
+        以可随机定位的二进制只读流打开远端文件（例如 SMB），用于按需分块 Range 传输。
+
+        :param fileitem: 远端文件项
+        :return: ``(seekable_binary_stream, file_size)`` 二元组；不支持时返回 None
+        """
+        _ = fileitem
+        return None
 
     @abstractmethod
     def upload(self, fileitem: _SchemaFileItem, path: Path,

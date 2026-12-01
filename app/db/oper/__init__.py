@@ -24,8 +24,10 @@ if TYPE_CHECKING:
     from app.db.oper.agenttask import AgentTaskOper
     from app.db.oper.downloadfailure import DownloadFailureOper
     from app.db.oper.downloadhistory import DownloadHistoryOper
+    from app.db.oper.downloadpending import DownloadPendingOper
     from app.db.oper.mediaserver import MediaServerOper
     from app.db.oper.message import MessageOper
+    from app.db.oper.musicartistalias import MusicArtistAliasOper
     from app.db.oper.plugindata import PluginDataOper
     from app.db.oper.systemconfig import SystemConfigOper
     from app.db.oper.transferpending import TransferPendingOper
@@ -39,8 +41,10 @@ _OPER_MODULES = {
     "AgentTaskOper": "agenttask",
     "DownloadFailureOper": "downloadfailure",
     "DownloadHistoryOper": "downloadhistory",
+    "DownloadPendingOper": "downloadpending",
     "MediaServerOper": "mediaserver",
     "MessageOper": "message",
+    "MusicArtistAliasOper": "musicartistalias",
     "PluginDataOper": "plugindata",
     "SystemConfigOper": "systemconfig",
     "TransferPendingOper": "transferpending",
@@ -79,8 +83,10 @@ __all__ = [
     "AgentTaskOper",
     "DownloadFailureOper",
     "DownloadHistoryOper",
+    "DownloadPendingOper",
     "MediaServerOper",
     "MessageOper",
+    "MusicArtistAliasOper",
     "PluginDataOper",
     "SystemConfigOper",
     "TransferPendingOper",

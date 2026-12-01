@@ -2,6 +2,7 @@
 Emby 媒体服务器客户端，负责内容查询、图片、刷新及 Webhook 转换。
 """
 
+import hashlib
 import json
 import re
 import traceback
@@ -16,17 +17,22 @@ from app.foundation.url import UrlUtils
 from app.modules._base.embybrowse import (
     EmbyBrowseConfig,
     emby_browse_items,
+    emby_build_auth_headers,
     emby_filter_options,
     emby_item_detail,
-    emby_report_progress,
+    emby_prepare_playback_session,
+    emby_report_progress_detail,
     emby_search_library,
     emby_season_episodes,
     emby_seasons,
+    emby_set_played,
     emby_stream_url,
     emby_subtitle_url,
 )
 from app.modules._base.mediaserver import (
+    emby_bound_user_id,
     emby_episode_numbers,
+    emby_latest_watch_state,
     emby_query_params,
     iter_emby_items,
     read_emby_query_items,
@@ -350,12 +356,13 @@ class Emby:
         if not self._host or not self._apikey:
             return None
         url = f"{self._host}emby/Users/AuthenticateByName"
+        device_id = f"mp-user-{hashlib.sha256(username.encode('utf-8')).hexdigest()[:16]}"
         try:
             res = RequestUtils(headers={
                 'X-Emby-Authorization': f'MediaBrowser Client="MoviePilot", '
-                f'Device="requests", '
-                f'DeviceId="1", '
-                f'Version="1.0.0", '
+                f'Device="MoviePilot", '
+                f'DeviceId="{device_id}", '
+                f'Version="3.0.0", '
                 f'Token="{self._apikey}"',
                 'Content-Type': 'application/json',
                 "Accept": "application/json"
@@ -599,15 +606,31 @@ class Emby:
             return []
 
     def _browse_config(
-        self, username: Optional[str] = None, *, require_user: bool = True
+        self, username: Optional[str] = None, *, require_user: bool = True, user_token: Optional[str] = None
     ) -> Optional[EmbyBrowseConfig]:
         """
         构造当前 Emby 实例的统一浏览协议配置。
 
         :param username: 可选用户名，用于限定用户可见数据
+        :param user_token: 可选绑定令牌，优先使用并严格限定用户
         :param require_user: 是否要求存在有效用户标识
         :return: 协议配置；未完成初始化或缺少所需用户时返回 None
         """
+        if user_token:
+            if not self._host:
+                return None
+            headers = emby_build_auth_headers(user_token, server_type="emby")
+            bound_user_id = emby_bound_user_id(
+                RequestUtils(headers=headers, timeout=15), self._host, user_token, username=username,
+            )
+            if not bound_user_id:
+                return None
+            return EmbyBrowseConfig(
+                host=self._host, api_key=user_token, user_id=bound_user_id, server_type="emby",
+                api_prefix="emby/", play_host=self._playhost,
+                request_factory=lambda: RequestUtils(headers=headers, timeout=15),
+                play_url_builder=self.get_play_url,
+            )
         if not self._host or not self._apikey:
             return None
         user_id = self.get_user(username) if username else self.user
@@ -642,11 +665,14 @@ class Emby:
         start_index: int = 0,
         limit: int = 30,
         username: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[_SchemaMediaServerBrowsePage]:
         """
         分页浏览 Emby 媒体库并支持筛选、排序和搜索。
+
+        :param user_token: 可选绑定令牌，读取该用户的观看状态
         """
-        cfg = self._browse_config(username)
+        cfg = self._browse_config(username, user_token=user_token)
         if not cfg:
             return None
         return emby_browse_items(
@@ -665,30 +691,36 @@ class Emby:
         )
 
     def get_filter_options(
-        self, library_id: Optional[str] = None, username: Optional[str] = None
+        self, library_id: Optional[str] = None, username: Optional[str] = None, user_token: Optional[str] = None
     ) -> Optional[_SchemaMediaServerFilterOptions]:
         """
         获取 Emby 指定媒体库的风格、年份与排序筛选选项。
+
+        :param user_token: 可选绑定令牌，读取该用户的观看状态
         """
-        cfg = self._browse_config(username)
+        cfg = self._browse_config(username, user_token=user_token)
         return emby_filter_options(cfg, library_id=library_id) if cfg else None
 
     def get_item_detail(
-        self, item_id: str, username: Optional[str] = None
+        self, item_id: str, username: Optional[str] = None, user_token: Optional[str] = None
     ) -> Optional[_SchemaMediaServerItemDetail]:
         """
         获取 Emby 单个条目的完整详情（含多版本及音轨字幕轨道）。
+
+        :param user_token: 可选绑定令牌，读取该用户的观看状态
         """
-        cfg = self._browse_config(username)
+        cfg = self._browse_config(username, user_token=user_token)
         return emby_item_detail(cfg, item_id) if cfg else None
 
     def get_seasons(
-        self, series_id: str, username: Optional[str] = None
+        self, series_id: str, username: Optional[str] = None, user_token: Optional[str] = None
     ) -> Optional[List[_SchemaMediaServerBrowseItem]]:
         """
         获取 Emby 电视剧的全部季卡片信息。
+
+        :param user_token: 可选绑定令牌，读取该用户的观看状态
         """
-        cfg = self._browse_config(username)
+        cfg = self._browse_config(username, user_token=user_token)
         return emby_seasons(cfg, series_id) if cfg else None
 
     def get_season_episodes(
@@ -698,11 +730,14 @@ class Emby:
         season_id: Optional[str] = None,
         season: Optional[int] = None,
         username: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerBrowseItem]]:
         """
         获取 Emby 电视剧指定季的全部单集详情卡片。
+
+        :param user_token: 可选绑定令牌，读取该用户的观看状态
         """
-        cfg = self._browse_config(username)
+        cfg = self._browse_config(username, user_token=user_token)
         return emby_season_episodes(cfg, series_id, season_id=season_id, season=season) if cfg else None
 
     def get_subtitle_url(self, item_id: str, subtitle_id: str) -> Optional[str]:
@@ -711,6 +746,52 @@ class Emby:
         """
         cfg = self._browse_config(require_user=False)
         return emby_subtitle_url(cfg, item_id, subtitle_id) if cfg else None
+
+    def prepare_playback_session(
+        self,
+        item_id: str,
+        *,
+        media_source_id: Optional[str] = None,
+        username: Optional[str] = None,
+        user_token: Optional[str] = None,
+        client_id: Optional[str] = None,
+        device_name: Optional[str] = None,
+        platform: Optional[str] = None,
+        app_version: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
+        """
+        向 Emby 申请本次播放会话的官方 PlaySessionId 并构造同源流会话头。
+        """
+        _ = platform
+        cfg = self._browse_config(username)
+        if not cfg:
+            return None
+        return emby_prepare_playback_session(
+            cfg,
+            item_id,
+            media_source_id=media_source_id,
+            user_token=user_token,
+            client_id=client_id,
+            device_name=device_name,
+            app_version=app_version,
+        )
+
+    def set_played(
+        self, item_id: str, *, played: bool, user_token: str, username: Optional[str] = None,
+    ) -> bool:
+        """
+        修改绑定账号的已播放状态，禁止使用配置账号或管理员令牌兜底。
+
+        :param item_id: 媒体条目标识
+        :param played: 目标已播放状态
+        :param user_token: 当前用户绑定的访问令牌
+        :param username: 绑定时认证的远端用户名
+        :return: 服务端确认写入时为 True
+        """
+        return emby_set_played(
+            self._host or "", item_id, played=played, user_token=user_token,
+            username=username, server_type="emby",
+        )
 
     def report_progress(
         self,
@@ -722,21 +803,47 @@ class Emby:
         is_paused: bool = False,
         state: str = "playing",
         username: Optional[str] = None,
-    ) -> bool:
+        play_session_id: Optional[str] = None,
+        event_name: Optional[str] = None,
+        client_id: Optional[str] = None,
+        device_name: Optional[str] = None,
+        platform: Optional[str] = None,
+        app_version: Optional[str] = None,
+        play_method: str = "DirectPlay",
+        playback_time_ms: Optional[int] = None,
+        audio_stream_index: Optional[int] = None,
+        subtitle_stream_index: Optional[int] = None,
+        user_token: Optional[str] = None,
+        started_reported: bool = False,
+        allow_userdata_write: bool = True,
+        scrobbled: bool = False,
+    ) -> dict[str, Any]:
         """
-        将客户端播放进度回传给 Emby 服务器。
+        将客户端播放进度与会话生命周期回传给 Emby 服务器（有用户令牌走实时会话，无令牌自动兜底 UserData）。
         """
-        _ = duration_ms
+        _ = platform, playback_time_ms, scrobbled
         cfg = self._browse_config(username)
         if not cfg:
-            return False
-        return emby_report_progress(
+            return {"reported": False, "mode": "unsupported", "started_sent": False, "needs_account_bind": False}
+        return emby_report_progress_detail(
             cfg,
             item_id,
             position_ms,
             media_source_id=media_source_id,
+            duration_ms=duration_ms,
             is_paused=is_paused,
             state=state,
+            play_session_id=play_session_id,
+            event_name=event_name,
+            client_id=client_id,
+            device_name=device_name,
+            app_version=app_version,
+            play_method=play_method,
+            audio_stream_index=audio_stream_index,
+            subtitle_stream_index=subtitle_stream_index,
+            user_token=user_token,
+            started_reported=started_reported,
+            allow_userdata_write=allow_userdata_write,
         )
 
     def search_library(
@@ -1357,19 +1464,31 @@ class Emby:
         item_id: str,
         item_type: Optional[str],
         media_source_id: Optional[str] = None,
+        *,
+        play_session_id: Optional[str] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[str]:
         """
-        为原生播放器构造支持 Range 的 Emby 静态文件流地址，支持指定多版本媒体源。
+        为原生播放器构造支持 Range 的 Emby 静态文件流地址，支持指定多版本媒体源与会话标识。
 
         :param item_id: Emby 条目标识
         :param item_type: 媒体服务器返回的条目类型
         :param media_source_id: 可选指定媒体源标识
+        :param play_session_id: 可选官方播放会话标识
+        :param user_token: 可选用户级访问令牌
         :return: Emby 原始媒体流地址；实例配置或条目标识缺失时返回 None
         """
         cfg = self._browse_config(require_user=False)
         if not cfg:
             return None
-        return emby_stream_url(cfg, item_id, item_type, media_source_id=media_source_id)
+        return emby_stream_url(
+            cfg,
+            item_id,
+            item_type,
+            media_source_id=media_source_id,
+            play_session_id=play_session_id,
+            user_token=user_token,
+        )
 
     def get_backdrop_url(self, item_id: str, image_tag: str, remote: Optional[bool] = False) -> str:
         """
@@ -1530,18 +1649,24 @@ class Emby:
         username: Optional[str] = None,
         *,
         query: Optional[MediaServerQueryOptions] = None,
+        user_token: Optional[str] = None,
     ) -> Optional[List[_SchemaMediaServerPlayItem]]:
         """
         查询用户最近入库的媒体条目。
 
         :param num: 最多保留的条目数量，默认 20；先查询 100 条再按库路径筛选
         :param username: 用于限定可见内容的用户名，省略时使用当前实例的查询用户
+        :param user_token: 当前用户绑定的媒体服务器令牌，优先使用其所属用户
         :param query: 可选查询内容投影，省略时保留原有请求和返回内容
         :return: 转换后的最新媒体列表；配置不完整、用户不可用或请求失败时返回 None
         """
         if not self._host or not self._apikey:
             return None
-        if username:
+        request = RequestUtils(headers={"X-Emby-Token": user_token}) if user_token else RequestUtils()
+        user: Optional[Union[str, int]]
+        if user_token:
+            user = emby_bound_user_id(request, self._host, user_token, username=username)
+        elif username:
             user = self.get_user(username)
         else:
             user = self.user
@@ -1552,12 +1677,12 @@ class Emby:
             "Limit": 100,
             "MediaTypes": "Video",
             "Fields": "ProductionYear,Path,BackdropImageTags,ImageTags",
-            "api_key": self._apikey,
+            "api_key": user_token or self._apikey,
         }
         options = query or MediaServerQueryOptions()
         try:
             params.update(emby_query_params(query.with_fields(MediaServerField.PATH) if query is not None else None))
-            res = RequestUtils().get_res(url, params)
+            res = request.get_res(url, params)
             if res:
                 result = res.json() or []
                 ret_latest: list[_SchemaMediaServerPlayItem] = []
@@ -1590,6 +1715,7 @@ class Emby:
                         if options.includes(MediaServerField.IMAGES)
                         else None
                     )
+                    played, unplayed_count = emby_latest_watch_state(item, query)
                     ret_latest.append(
                         _SchemaMediaServerPlayItem(
                             id=item.get("Id"),
@@ -1598,6 +1724,9 @@ class Emby:
                             title=item.get("Name"),
                             subtitle=str(item.get("ProductionYear")) if item.get("ProductionYear") else None,
                             type=item_type,
+                            item_type=item.get("Type"),
+                            played=played,
+                            unplayed_count=unplayed_count,
                             image=image,
                             link=link,
                             BackdropImageTags=item.get("BackdropImageTags")

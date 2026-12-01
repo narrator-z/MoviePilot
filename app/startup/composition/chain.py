@@ -50,7 +50,10 @@ from app.chain.transfer.filter import (
     reset_network_filesystem_port,
 )
 from app.db.adapters.chain import TransactionalChainDurableEventWriter
-from app.db.adapters.download import TransactionalDownloadFailureRepository
+from app.db.adapters.download import (
+    TransactionalDownloadFailureRepository,
+    TransactionalDownloadPendingRepository,
+)
 from app.db.adapters.mediaserver import TransactionalMediaServerRepository
 from app.db.adapters.subscriptionactivity import TransactionalSubscriptionActivityRepository
 from app.db.adapters.transfer.admission import TransactionalTransferAdmissionRepository
@@ -84,6 +87,34 @@ from app.startup.composition.subscription import (
 _event_manager_factory: Callable[[], EventManager] = EventManager
 
 
+class _LazyMusicArtistAliasRepository:
+    """
+    首次处理音乐归一请求时才加载艺人表适配器，避免增加普通启动导入。
+    """
+
+    def __init__(self) -> None:
+        """
+        延后创建数据库适配器实例。
+        """
+        self._repository: Any | None = None
+
+    def _get_repository(self) -> Any:
+        """
+        在首次仓储操作时导入并缓存具体适配器。
+        """
+        if self._repository is None:
+            from app.db.adapters.musicartistalias import TransactionalMusicArtistAliasRepository
+
+            self._repository = TransactionalMusicArtistAliasRepository()
+        return self._repository
+
+    def __getattr__(self, name: str) -> Any:
+        """
+        将仓储方法交给延迟初始化的事务适配器处理。
+        """
+        return getattr(self._get_repository(), name)
+
+
 def execute_legacy_transfer_command(**kwargs: Any) -> Any:
     """
     将旧 Chain 整理接口延迟转发到 TransferChain 的唯一持久化命令。
@@ -109,6 +140,7 @@ def build_chain_runtime_context(
         plugin_manager=PluginManager(),
         event_manager=_event_manager_factory(),
         message_oper=MessageOper(),
+        music_artist_alias_repository=cast(Any, _LazyMusicArtistAliasRepository()),
         message_helper=dependencies.message_helper,
         file_cache=FileCache(),
         async_file_cache=AsyncFileCache(),
@@ -136,7 +168,8 @@ def build_chain_runtime_context(
         transfer_admission_repository=TransactionalTransferAdmissionRepository(SessionFactory),
         transfer_execution_repository=dependencies.transfer_execution,
         media_server_repository=TransactionalMediaServerRepository(SessionFactory),
-        download_failure_repository=TransactionalDownloadFailureRepository(SessionFactory),
+        download_failure_repository=TransactionalDownloadFailureRepository(SessionFactory, async_session_scope),
+        download_pending_repository=TransactionalDownloadPendingRepository(SessionFactory),
         user_repository=build_transactional_user_repository(),
         classification_service=classification_service,
         legacy_transfer_command=execute_legacy_transfer_command,
@@ -202,7 +235,11 @@ def configure_module_runtime_provider() -> None:
     """
     在组合层登记惰性宿主模块运行时，不在此阶段实例化具体模块管理器。
     """
-    configure_module_runtime(lambda: cast(ModuleRuntime, ModuleManager()))
+    getter = getattr(ModuleManager, "get_existing_instance", None)
+    configure_module_runtime(
+        lambda: cast(ModuleRuntime, ModuleManager()),
+        existing=lambda: cast(ModuleRuntime | None, getter() if callable(getter) else None),
+    )
 
 
 def reset_chain_services() -> None:

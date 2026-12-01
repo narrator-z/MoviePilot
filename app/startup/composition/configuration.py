@@ -37,7 +37,7 @@ from app.db.adapters.classification import (
 from app.db.adapters.configuration import TransactionalUserConfigurationRepository
 from app.db.oper.systemconfig import SystemConfigOper
 from app.db.session import SessionFactory
-from app.runtime.config import Settings
+from app.runtime.config import Settings, normalize_music_track_match_setting
 from app.runtime.settings import (
     configure_runtime_setting_provider,
     configure_runtime_setting_updater,
@@ -182,6 +182,10 @@ def build_api_runtime_config(settings: Settings) -> ApiRuntimeConfig:
         app_domain=settings.APP_DOMAIN,
         nginx_port=settings.NGINX_PORT,
         passkey_require_uv=settings.PASSKEY_REQUIRE_UV,
+        passkey_native_ios_origin=settings.PASSKEY_NATIVE_IOS_ORIGIN,
+        passkey_native_android_origin=settings.PASSKEY_NATIVE_ANDROID_ORIGIN,
+        passkey_native_harmony_origin=settings.PASSKEY_NATIVE_HARMONY_ORIGIN,
+        passkey_native_instance_urls=settings.PASSKEY_NATIVE_INSTANCE_URLS,
     )
 
 
@@ -285,8 +289,11 @@ def build_chain_runtime_config(settings: Settings) -> ChainRuntimeConfig:
         scrap_image_alias=settings.SCRAP_IMAGE_ALIAS,
         scrap_4k_background=settings.SCRAP_4K_BACKGROUND,
         music_metadata_to_simplified=settings.MUSIC_METADATA_TO_SIMPLIFIED,
+        music_artist_canonical_name=settings.MUSIC_ARTIST_CANONICAL_NAME,
+        music_artist_name_fallback=settings.MUSIC_ARTIST_NAME_FALLBACK,
         music_lyrics_to_simplified=settings.MUSIC_LYRICS_TO_SIMPLIFIED,
         music_cue_enable=settings.MUSIC_CUE_ENABLE,
+        music_track_match=normalize_music_track_match_setting(settings.MUSIC_TRACK_MATCH),
         music_release_region_priority=tuple(
             item.strip().upper() for item in settings.MUSIC_RELEASE_REGION_PRIORITY.split(",") if item.strip()
         ),
@@ -325,6 +332,7 @@ def build_chain_runtime_config(settings: Settings) -> ChainRuntimeConfig:
         television_subscribe_url=settings.MP_DOMAIN("#/subscribe/tv?tab=mysub"),
         music_subscribe_url=settings.MP_DOMAIN("#/subscribe/music?tab=mysub"),
         user_agent=settings.USER_AGENT,
+        site_user_agent=settings.SITE_USER_AGENT,
         normal_user_agent=settings.NORMAL_USER_AGENT,
         proxy=settings.PROXY,
         proxy_server=settings.PROXY_SERVER,

@@ -17,10 +17,9 @@ from app.application.audio import AudioMetadataHelper
 from app.application.classification.reference import (
     append_classification_category_path,
     category_path_below_media_type,
-    classification_media_type,
     ensure_path_within_root,
 )
-from app.application.directory import DirectoryHelper
+from app.application.directory import DirectoryHelper, build_media_library_path
 from app.application.formatting import EpisodeFormatRuleHelper
 from app.application.messaging.message import TemplateHelper
 from app.application.transfer.execution import (
@@ -33,6 +32,7 @@ from app.application.transfer.execution import (
     build_transfer_overwrite_paths,
 )
 from app.application.transfer.workflow import (
+    TRANSFER_PLAN_CHECKPOINT_VERSION,
     TransferPlanCheckpoint,
     TransferPlanItem,
     TransferPlanningInput,
@@ -1629,6 +1629,7 @@ class TransHandler:
             target_oper: StorageBase,
             target_file: Path,
             transfer_type: str,
+            allow_rename_move: bool = False,
     ) -> tuple[Optional[FileItem], str]:
         """
         先完整暂存新版本，再备份旧版本、提升新文件，最后清理备份和移动源。
@@ -1643,6 +1644,7 @@ class TransHandler:
         :param target_oper: 目标存储适配器
         :param target_file: 需要替换的旧目标路径
         :param transfer_type: 整理方式；move 在新目标提升成功前保留源文件
+        :param allow_rename_move: 当前检查点是否启用同共享 move 的改名暂存
         :return: 新目标文件项及提示；源目标相同或落地失败时文件项为 None
         """
         if (source_fileitem.get("storage") == target_storage
@@ -1653,12 +1655,30 @@ class TransHandler:
             target_path=target_file.as_posix(), transfer_type=transfer_type,
         )
         stage, backup = Path(stage_path), Path(backup_path)
-        # move 也先 copy，提升成功前始终保留源文件。
+        source_path = Path(cast(str, source_fileitem["path"]))
+        rename_move = (
+            allow_rename_move
+            and transfer_type == "move"
+            and source_fileitem.get("storage") == target_storage
+            and target_oper.supports_rename_move(source_path, target_file)
+        )
+        if rename_move:
+            return cls.__replace_target_with_rename_move_steps(
+                step_runner=step_runner,
+                source_fileitem=source_fileitem,
+                target_storage=target_storage,
+                source_oper=source_oper,
+                target_oper=target_oper,
+                target_file=target_file,
+                backup_file=backup,
+            )
+        materialize_type = "copy" if transfer_type == "move" else transfer_type
+        # 普通 move 先复制，待正式目标提升成功后再删除源文件。
         new_item, message = cls.__execute_transfer_with_steps(
             step_runner=step_runner, source_fileitem=source_fileitem,
             target_storage=target_storage, source_oper=source_oper,
             target_oper=target_oper, target_file=stage,
-            transfer_type="copy" if transfer_type == "move" else transfer_type,
+            transfer_type=materialize_type,
             require_target_absent=True,
             materialize_kind="stage_overwrite_target",
         )
@@ -1701,7 +1721,7 @@ class TransHandler:
             """
             cls.__assert_file_identity(new_item, target_oper.get_item_strict(target_file))
 
-        if transfer_type == "move":
+        if transfer_type == "move" and not rename_move:
             retained_backup = (
                 backup_item if backup_item is not None and source_identity.storage == "local"
                 and backup_item.storage == "local" and source_identity.fileid
@@ -1722,6 +1742,84 @@ class TransHandler:
             kind="delete_overwrite_backup",
             before_delete=confirm_replacement, frozen_item=backup_item,
         )
+        return new_item, message
+
+    @classmethod
+    def __replace_target_with_rename_move_steps(
+            cls,
+            *,
+            step_runner: Optional[TransferStepRunner],
+            source_fileitem: dict[str, Any],
+            target_storage: str,
+            source_oper: StorageBase,
+            target_oper: StorageBase,
+            target_file: Path,
+            backup_file: Path,
+    ) -> tuple[Optional[FileItem], str]:
+        """
+        先改名备份旧目标，再将同存储源文件改名为正式目标。
+
+        仅由新版检查点在存储确认支持原生改名时调用。移动失败会保留源文件和旧目标备份，
+        持久步骤恢复沿用冻结目标；旧版检查点继续使用复制暂存顺序。
+
+        :param step_runner: 持久步骤执行器；None 时同步执行
+        :param source_fileitem: 用于步骤身份和文件核验的冻结源快照
+        :param target_storage: 源和目标所在的存储标识
+        :param source_oper: 提供源文件严格查询的适配器
+        :param target_oper: 提供目标严格查询、改名和删除的适配器
+        :param target_file: 正式目标路径
+        :param backup_file: 旧目标的确定性备份路径
+        :return: 新目标文件项及提示；目标落地失败时文件项为 None
+        """
+        source_item = FileItem.model_validate(source_fileitem)
+        source_path = Path(cast(str, source_item.path))
+
+        def confirm_source() -> None:
+            """
+            备份旧目标前核对源文件仍与冻结快照一致。
+            """
+            cls.__assert_file_identity(source_item, source_oper.get_item_strict(source_path))
+
+        backup_item = cls.__rename_with_step(
+            step_runner=step_runner,
+            storage_oper=target_oper,
+            storage=target_storage,
+            source=target_file,
+            target=backup_file,
+            kind="backup_overwrite_target",
+            allow_missing_source=True,
+            before_rename=confirm_source,
+        )
+        new_item, message = cls.__execute_transfer_with_steps(
+            step_runner=step_runner,
+            source_fileitem=source_fileitem,
+            target_storage=target_storage,
+            source_oper=source_oper,
+            target_oper=target_oper,
+            target_file=target_file,
+            transfer_type="move",
+            require_target_absent=True,
+            materialize_kind="promote_overwrite_target",
+        )
+        if new_item is None:
+            return None, message
+
+        def confirm_replacement() -> None:
+            """
+            清理旧目标备份前核对新目标仍与移动回执一致。
+            """
+            cls.__assert_file_identity(new_item, target_oper.get_item_strict(target_file))
+
+        if backup_item is not None:
+            cls.__delete_target_with_step(
+                step_runner=step_runner,
+                target_oper=target_oper,
+                target_storage=target_storage,
+                target_file=backup_file,
+                kind="delete_overwrite_backup",
+                before_delete=confirm_replacement,
+                frozen_item=backup_item,
+            )
         return new_item, message
 
     @classmethod
@@ -2087,6 +2185,55 @@ class TransHandler:
         )
         return bool(result.payload.get("allowed")), str(result.payload.get("reason") or "")
 
+    @classmethod
+    def __execute_planned_transfer(
+            cls,
+            *,
+            step_runner: Optional[TransferStepRunner],
+            source_fileitem: dict[str, Any],
+            target_storage: str,
+            source_oper: StorageBase,
+            target_oper: StorageBase,
+            target_file: Path,
+            transfer_type: str,
+            over_flag: bool,
+            allow_rename_move: bool,
+    ) -> tuple[Optional[FileItem], str]:
+        """
+        按已冻结的覆盖裁决执行普通转移或安全替换。
+
+        :param step_runner: 持久步骤执行器；None 时同步执行
+        :param source_fileitem: 计划冻结的源文件快照
+        :param target_storage: 目标存储标识
+        :param source_oper: 源文件存储适配器
+        :param target_oper: 目标文件存储适配器
+        :param target_file: 计划冻结的最终目标路径
+        :param transfer_type: 已冻结的整理方式
+        :param over_flag: 覆盖裁决是否允许替换当前目标
+        :param allow_rename_move: 当前检查点是否允许使用同共享原生改名
+        :return: 落地后的文件项及适配器提示；失败时文件项为 None
+        """
+        if over_flag:
+            return cls.__replace_target_with_steps(
+                step_runner=step_runner,
+                source_fileitem=source_fileitem,
+                target_storage=target_storage,
+                source_oper=source_oper,
+                target_oper=target_oper,
+                target_file=target_file,
+                transfer_type=transfer_type,
+                allow_rename_move=allow_rename_move,
+            )
+        return cls.__execute_transfer_with_steps(
+            step_runner=step_runner,
+            source_fileitem=source_fileitem,
+            target_storage=target_storage,
+            source_oper=source_oper,
+            target_oper=target_oper,
+            target_file=target_file,
+            transfer_type=transfer_type,
+        )
+
     def __execute_directory_leaf(
             self, *, planned_item: TransferPlanItem, checkpoint: TransferPlanCheckpoint,
             meta: MetaBase, mediainfo: MediaInfo | MusicInfo,
@@ -2120,11 +2267,16 @@ class TransHandler:
         )
         if failure:
             return None, failure
-        execute_transfer = self.__replace_target_with_steps if over_flag else self.__execute_transfer_with_steps
-        new_item, error = execute_transfer(
-            step_runner=step_runner, source_fileitem=planned_item.source_fileitem,
-            target_storage=planned_item.target_storage, source_oper=source_oper, target_oper=target_oper,
-            target_file=Path(planned_item.target_path), transfer_type=transfer_type,
+        new_item, error = self.__execute_planned_transfer(
+            step_runner=step_runner,
+            source_fileitem=planned_item.source_fileitem,
+            target_storage=planned_item.target_storage,
+            source_oper=source_oper,
+            target_oper=target_oper,
+            target_file=Path(planned_item.target_path),
+            transfer_type=transfer_type,
+            over_flag=over_flag,
+            allow_rename_move=checkpoint.schema_version == TRANSFER_PLAN_CHECKPOINT_VERSION,
         )
         if not new_item:
             return None, TransferInfo(
@@ -2133,6 +2285,23 @@ class TransHandler:
                 transfer_type=transfer_type, need_notify=checkpoint.need_notify,
             )
         return new_item, None
+
+    @staticmethod
+    def __resolve_leaf_size(
+        planned_item: TransferPlanItem,
+        target_item: FileItem,
+    ) -> int:
+        """
+        读取目录叶子文件的有效字节数，优先使用冻结源大小，缺失时回退到目标回执大小。
+
+        :param planned_item: 包含冻结源快照的目录叶子操作
+        :param target_item: 本次实际落地后的目标文件项
+        :return: 叶子文件的字节数；源和目标均未提供大小时返回 0
+        """
+        source_size = FileItem.model_validate(planned_item.source_fileitem).size
+        if source_size is not None:
+            return source_size
+        return target_item.size or 0
 
     def execute_transfer_plan(
         self,
@@ -2271,10 +2440,13 @@ class TransHandler:
                 )
                 if failure:
                     return failure
+                target_leaf = cast(FileItem, new_item)
                 self.__update_result(
                     result=result,
                     file_list=[planned_item.source_fileitem.get("path")],
-                    file_list_new=[cast(FileItem, new_item).path],
+                    file_list_new=[target_leaf.path],
+                    file_count=1,
+                    total_size=self.__resolve_leaf_size(planned_item, target_leaf),
                 )
             self.__cleanup_with_step(
                 step_runner=step_runner,
@@ -2389,11 +2561,7 @@ class TransHandler:
                 result=result,
             )
         else:
-            execute_transfer = (
-                self.__replace_target_with_steps if over_flag
-                else self.__execute_transfer_with_steps
-            )
-            new_item, error = execute_transfer(
+            new_item, error = self.__execute_planned_transfer(
                 step_runner=step_runner,
                 source_fileitem=planned_item.source_fileitem,
                 target_storage=target_storage,
@@ -2401,6 +2569,8 @@ class TransHandler:
                 target_oper=target_oper,
                 target_file=target_file,
                 transfer_type=transfer_type,
+                over_flag=over_flag,
+                allow_rename_move=checkpoint.schema_version == TRANSFER_PLAN_CHECKPOINT_VERSION,
             )
             if new_item:
                 self.__update_result(
@@ -2816,6 +2986,7 @@ class TransHandler:
                     target_storage=target_storage, source_oper=source_oper,
                     target_oper=target_oper, target_file=target_file,
                     transfer_type=transfer_type,
+                    allow_rename_move=True,
                 )
             except RuntimeError as error:
                 return None, str(error)
@@ -2893,42 +3064,12 @@ class TransHandler:
         :param need_category_folder: 是否添加分类目录；None 时沿用目录设置
         :return: 最终媒体库目录路径；不创建目录
         """
-        if not target_dir.library_path:
-            raise ValueError("媒体库目录路径为空")
-        if need_type_folder is None:
-            need_type_folder = target_dir.library_type_folder
-        if need_category_folder is None:
-            need_category_folder = target_dir.library_category_folder
-        if not target_dir.media_type and need_type_folder and mediainfo.type:
-            library_dir = Path(target_dir.library_path) / mediainfo.type.value
-        elif target_dir.media_type and need_type_folder:
-            type_folder = (
-                classification_media_type(target_dir.media_type)
-                or target_dir.media_type
-            )
-            library_dir = Path(target_dir.library_path) / type_folder
-        else:
-            library_dir = Path(target_dir.library_path)
-        if need_category_folder:
-            helper = DirectoryHelper()
-            category_path = helper.category_path_for_directory(
-                target_dir,
-                mediainfo,
-            )
-            if category_path:
-                category_path = category_path_below_media_type(
-                    category_path,
-                    target_dir.media_type or mediainfo.type,
-                    type_folder_enabled=bool(need_type_folder),
-                )
-            if category_path:
-                # 固定 ID 使用当前策略路径，旧配置和人工覆盖使用安全路径快照。
-                library_dir = append_classification_category_path(
-                    library_dir,
-                    category_path,
-                )
-
-        return library_dir
+        return build_media_library_path(
+            target_dir,
+            mediainfo,
+            need_type_folder=need_type_folder,
+            need_category_folder=need_category_folder,
+        )
 
     @staticmethod
     def get_naming_dict(

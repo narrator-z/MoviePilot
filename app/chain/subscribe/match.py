@@ -33,7 +33,7 @@ from app.domain.context import (
     TorrentInfo,
 )
 from app.domain.meta.metabase import MetaBase
-from app.domain.meta.words import WordsMatcher
+from app.domain.meta.words import WordsMatcher, is_global_custom_words_token
 from app.domain.metainfo import MetaInfo
 from app.runtime.log import logger
 from app.runtime.stop import runtime_stop_state
@@ -53,6 +53,46 @@ def _record_match_resource(context: Context, decision: str, reason: Optional[str
     activity = current_activity_run()
     if activity:
         activity.resource(context, decision, reason)
+
+
+def _should_reparse_torrent_meta(
+    wordsmatcher: WordsMatcher,
+    torrent_info: TorrentInfo,
+    torrent_meta: MetaBase,
+    custom_words_list: list[str],
+) -> bool:
+    """
+    判断订阅自定义识别词是否需要对候选种子重新执行元数据识别。
+
+    普通覆盖模式下仅在订阅规则命中原始标题或副标题时重算；包含 ``@global`` 时仅在预处理结果相对默认全局规则发生变化
+    （或与候选缓存中的 ``org_string`` 不一致）时重算，避免仅命中全局规则的无关候选重复触发外部元数据查询。
+
+    :param wordsmatcher: 识别词匹配器实例
+    :param torrent_info: 候选种子原始信息
+    :param torrent_meta: 候选种子当前缓存的解析元数据
+    :param custom_words_list: 按行拆分的订阅自定义识别词列表
+    :return: 需要按订阅识别词重新构造 ``MetaInfo`` 并识别媒体时返回 True
+    """
+    raw_title = torrent_info.title or torrent_meta.org_string or ""
+    raw_subtitle = torrent_info.description
+    if not hasattr(wordsmatcher, "prepare_with_subtitle"):
+        _, apply_words = wordsmatcher.prepare(
+            torrent_meta.org_string or raw_title,
+            custom_words=custom_words_list,
+        )
+        return bool(apply_words)
+    custom_title, custom_subtitle, apply_words = wordsmatcher.prepare_with_subtitle(
+        raw_title, raw_subtitle, custom_words=custom_words_list
+    )
+    if not any(is_global_custom_words_token(word) for word in custom_words_list):
+        return bool(apply_words)
+    default_title, default_subtitle, _ = wordsmatcher.prepare_with_subtitle(
+        raw_title, raw_subtitle
+    )
+    if (custom_title, custom_subtitle) != (default_title, default_subtitle):
+        return True
+    cached_org = getattr(torrent_meta, "org_string", None)
+    return bool(apply_words and cached_org is not None and custom_title != cached_org)
 
 
 def _record_filter_rejection(helper: TorrentHelper, context: Context, params: Dict[str, Any]) -> None:
@@ -262,6 +302,42 @@ def _prepare_subscription_match(
     return meta, mediainfo, routed_torrents, domains, sub_sites
 
 
+def _recognition_candidates(
+    torrents: Dict[str, List[Context]], subscribes: list[SubscriptionSnapshot],
+) -> Dict[str, List[Context]]:
+    """
+    外部重识别前按当前订阅的明确类型和标题季号裁剪未知身份候选。
+
+    自定义识别词可能改变类型和季号，因此保留完整候选；未知类型、未标季、别名和年份差异
+    同样保留。已经识别出的身份仍交给原有索引及严格匹配处理，不能用预筛替代身份复核。
+
+    :param torrents: 按站点组织的共享资源，不修改输入及候选本身
+    :param subscribes: 本轮实际需要匹配的活动订阅
+    :return: 仍可能被当前订阅使用的候选，保持原站点及资源顺序
+    """
+    if not subscribes:
+        return {}
+    if any(subscribe.custom_words for subscribe in subscribes):
+        return torrents
+    scopes = {(CandidateIndex.normalize_media_type(subscribe.type), CandidateIndex.normalize_int(subscribe.season))
+              for subscribe in subscribes}
+    selected: Dict[str, List[Context]] = {}
+    for domain, contexts in torrents.items():
+        selected[domain] = []
+        for context in contexts:
+            meta = getattr(context, "meta_info", None)
+            media = getattr(context, "media_info", None)
+            if meta is None or (media and resolve_media_identity(media=media)[1]):
+                selected[domain].append(context)
+                continue
+            media_type = CandidateIndex.normalize_media_type(getattr(meta, "type", None))
+            seasons = CandidateIndex.meta_seasons(meta)
+            if any((not media_type or not target_type or media_type == target_type)
+                   and (not seasons or season is None or season in seasons) for target_type, season in scopes):
+                selected[domain].append(context)
+    return selected
+
+
 def _prepare_match_torrents(
     torrents: Dict[str, List[Context]],
 ) -> Dict[str, List[Context]]:
@@ -403,12 +479,11 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
             if not lock_acquired:
                 return
 
-            processed_torrents = self._prepare_match_torrents(torrents)
-            candidate_index, fresh_fact_lease = CandidateIndex(processed_torrents), FreshFactLease()
-
             subscribes = self.subscription_repository.list(self.get_states_for_search("R"))
             if mtype is not None:
                 subscribes = [subscribe for subscribe in subscribes if subscribe.type == mtype]
+            processed_torrents = self._prepare_match_torrents(_recognition_candidates(torrents, subscribes))
+            candidate_index, fresh_fact_lease = CandidateIndex(processed_torrents), FreshFactLease()
             total_num = len(subscribes)
             summary.total = total_num
             logger.info(summary.start_log())
@@ -531,6 +606,18 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
                 text=(f"已检查订阅（{summary.finished}/{total_num}）"),
             )
 
+    def _reconcile_pending_before_match(
+        self,
+        subscribe: SubscriptionSnapshot,
+    ) -> Optional[SubscriptionSnapshot]:
+        """
+        单条订阅进入匹配前先核对其待确认提交；若已确认并完成订阅则返回 None。
+        """
+        reconciled = self.reconcile_pending_downloads(subscription_id=subscribe.id)
+        if not reconciled.confirmed:
+            return subscribe
+        return cast(Optional[SubscriptionSnapshot], self.subscription_repository.get(subscribe.id))
+
     def _match_subscription(
         self,
         *,
@@ -548,8 +635,11 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
             activity.counts["sites"] = len(execution_context.refresh_sites) or len(processed_torrents)
             activity.details["sites"] = cast(Any, list(execution_context.refresh_sites))
             activity.details["candidate_scope"] = "shared"
+            current = self._reconcile_pending_before_match(subscribe)
+            if current is None:
+                return "completed"
             result = self._execute_match(
-                subscribe=subscribe, processed_torrents=processed_torrents,
+                subscribe=current, processed_torrents=processed_torrents,
                 candidate_index=candidate_index, fresh_fact_lease=fresh_fact_lease,
                 execution_context=execution_context,
             )
@@ -637,37 +727,34 @@ class SubscribeMatchOwner(_SubscribeOwnerBase):
                     logger.debug(f"{torrent_info.site_name} - {torrent_info.title} 不符合订阅站点要求")
                     continue
 
-                # 有自定义识别词时，需要判断是否需要重新识别
-                if custom_words_list:
-                    # 从原始标题重新应用识别词，避免对已改写文本重复替换。
-                    _, apply_words = wordsmatcher.prepare(
-                        cast(str, torrent_meta.org_string), custom_words=custom_words_list
+                # 有自定义识别词时，仅在实际改变候选预处理结果或命中专属规则时重新识别
+                if custom_words_list and _should_reparse_torrent_meta(
+                    wordsmatcher, torrent_info, torrent_meta, custom_words_list
+                ):
+                    logger.debug(
+                        f"{torrent_info.site_name} - {torrent_info.title} 因订阅存在自定义识别词，重新识别元数据..."
                     )
-                    if apply_words:
-                        logger.debug(
-                            f"{torrent_info.site_name} - {torrent_info.title} 因订阅存在自定义识别词，重新识别元数据..."
+                    torrent_meta = MetaInfo(
+                        title=cast(str, torrent_info.title),
+                        subtitle=torrent_info.description,
+                        custom_words=custom_words_list,
+                    )
+                    _context.meta_info = torrent_meta
+                    torrent_mediainfo = MediaChain().recognize_by_meta(
+                        torrent_meta,
+                        episode_group=subscribe.episode_group,
+                        obtain_images=False,
+                    )
+                    if torrent_mediainfo:
+                        torrent_mediainfo.clear()
+                        _context.media_info = torrent_mediainfo
+                        _context.match_source = _get_media_id_match_source(
+                            torrent_mediainfo
                         )
-                        torrent_meta = MetaInfo(
-                            title=cast(str, torrent_info.title),
-                            subtitle=torrent_info.description,
-                            custom_words=custom_words_list,
+                        _context.candidate_recognized = bool(
+                            resolve_media_identity(media=torrent_mediainfo)[1]
                         )
-                        _context.meta_info = torrent_meta
-                        torrent_mediainfo = MediaChain().recognize_by_meta(
-                            torrent_meta,
-                            episode_group=subscribe.episode_group,
-                            obtain_images=False,
-                        )
-                        if torrent_mediainfo:
-                            torrent_mediainfo.clear()
-                            _context.media_info = torrent_mediainfo
-                            _context.match_source = _get_media_id_match_source(
-                                torrent_mediainfo
-                            )
-                            _context.candidate_recognized = bool(
-                                resolve_media_identity(media=torrent_mediainfo)[1]
-                            )
-                            _context.media_info_is_target = False
+                        _context.media_info_is_target = False
 
                 # 如果仍然没有识别到媒体信息，尝试标题匹配
                 if not torrent_mediainfo or not resolve_media_identity(media=torrent_mediainfo)[1]:

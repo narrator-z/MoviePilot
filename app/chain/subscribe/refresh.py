@@ -15,6 +15,7 @@ from app.application.subscription.activity import activity_time, subscription_ac
 from app.application.subscription.contract import (
     SubscriptionSnapshot,
     build_subscribe_meta,
+    resolve_subscribe_media_type,
     subscribe_media_key,
     subscribe_media_keys,
 )
@@ -44,6 +45,17 @@ from app.schemas.types import (
     MediaSource,
     MediaType,
 )
+
+
+def _reconcile_pending_downloads_if_available(owner: Any) -> None:
+    """
+    在混入了待确认下载核对能力的订阅链上触发核对，兼容独立构造的刷新组件单元测试。
+
+    :param owner: 订阅刷新组件或完整 ``SubscribeChain`` 实例
+    """
+    reconcile = getattr(owner, "reconcile_pending_downloads", None)
+    if callable(reconcile):
+        reconcile()
 
 
 class SubscribeRefreshOwner(SubscribeMetadataOwner):
@@ -193,6 +205,8 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
         :param mtype: 可选媒体类型，省略时检查所有类型
         """
         repository = self.subscription_repository
+        # 检查订阅前先核对待确认提交，确保延迟出现在下载器的任务及时补记历史并更新订阅状态。
+        _reconcile_pending_downloads_if_available(self)
         subscribes = repository.list()
         if mtype is not None:
             subscribes = [subscribe for subscribe in subscribes if subscribe.type == mtype]
@@ -285,10 +299,12 @@ class SubscribeRefreshOwner(SubscribeMetadataOwner):
                         "current": subscribe.id,
                     },
                 )
-            try:
-                mtype = MediaType(subscribe.type)
-            except ValueError:
-                logger.error(f"订阅 {subscribe.name} 类型错误：{subscribe.type}")
+            mtype = resolve_subscribe_media_type(subscribe.type)
+            if mtype is None:
+                logger.warning(
+                    f"跳过无效订阅记录：id={subscribe.id}，标题={subscribe.name or '<空>'}，"
+                    f"类型={subscribe.type or '<空>'}"
+                )
                 continue
             # 先按订阅的主媒体身份预热对应数据源，再对 TMDB 额外预热分集接口。
             if mtype == MediaType.MUSIC:

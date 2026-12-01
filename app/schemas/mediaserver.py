@@ -3,6 +3,7 @@
 """
 
 from enum import Enum
+from math import isfinite as _isfinite
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Union
 from typing import TypedDict as _TypedDict
@@ -162,6 +163,18 @@ class RefreshMediaItem(BaseModel):
     target_path: Optional[Path] = Field(default=None, description="目录")
 
 
+class MediaServerPlayedRequest(BaseModel):
+    """
+    显式修改当前绑定媒体账号的已播放状态；不接受客户端指定远端用户或令牌。
+    """
+
+    server: str = Field(..., min_length=1, description="目标媒体服务器配置名")
+    item_id: str = Field(..., pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$", description="Emby/Jellyfin/Plex 媒体条目标识，只接受字母、数字、下划线和连字符")
+    played: bool = Field(..., strict=True, description="True 标记已播放，False 取消已播放")
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
 class MediaServerLibrary(BaseModel):
     """
     媒体服务器媒体库信息。
@@ -237,6 +250,82 @@ class MediaServerSubtitleTrack(BaseModel):
     url: str = Field(description="当前 MoviePilot 实例的字幕流地址")
 
 
+MediaServerSyncMode = Literal["session", "userdata", "scrobble", "none"]
+MediaServerProgressReportMode = Literal["session", "userdata", "scrobble", "unsupported"]
+MediaServerBindingStatus = Literal["bound", "invalid", "unbound", "builtin", "unsupported"]
+MediaServerPlaybackRouteKind = Literal["strm_direct", "server_lan", "server_wan", "mp_proxy"]
+MediaServerProgressEventName = Literal[
+    "Start",
+    "TimeUpdate",
+    "Pause",
+    "Unpause",
+    "Seek",
+    "AudioTrackChange",
+    "SubtitleTrackChange",
+    "Stop",
+]
+
+
+class MediaServerPlaybackRoute(BaseModel):
+    """
+    客户端可按优先级探测与降级的单条媒体播放路由候选。
+    """
+
+    kind: MediaServerPlaybackRouteKind = Field(
+        description="路由类型：strm_direct、server_lan、server_wan 或 mp_proxy"
+    )
+    url: str = Field(description="该路由对应的媒体流地址（不含内嵌凭据查询参数）")
+    probe_url: Optional[str] = Field(
+        default=None,
+        description="客户端用于快速连通性探测的无鉴权轻量端点地址",
+    )
+    headers: Dict[str, str] = Field(
+        default_factory=dict,
+        description="仅在严格同源请求时附加的媒体服务器用户级请求头，跨源重定向必须剥离",
+    )
+    priority: int = Field(default=100, description="路由优先级数值，越小越优先尝试")
+    requires_same_origin_auth: bool = Field(
+        default=False,
+        description="是否为 MoviePilot 实例同源代理流（需要附带 MoviePilot 令牌与资源 Cookie）",
+    )
+
+
+class MediaServerChapter(BaseModel):
+    """
+    播放时间轴上的章节起点，不携带媒体服务器凭据或本地路径。
+    """
+
+    start_ms: int = Field(ge=0, description="章节起点，单位为毫秒，从零开始")
+    title: str = Field(default="", description="原始章节标题；为空时由客户端显示章节序号")
+    image_url: Optional[str] = Field(default=None, description="可选的安全章节缩略图地址；当前未提供时为 None")
+
+    @classmethod
+    def from_entries(
+        cls, entries: list[tuple[Any, Any]], *, units_per_ms: int = 1, duration_ms: Optional[int] = None
+    ) -> list["MediaServerChapter"]:
+        """
+        规范化上游章节，丢弃无效时间和片尾之外的记录，排序并合并相同起点。
+
+        :param entries: 上游章节时间和原始标题对，不修改输入
+        :param units_per_ms: 每毫秒对应的上游时间单位数，Emby ticks 使用 10000
+        :param duration_ms: 当前版本时长；未知时不裁剪结束边界
+        :return: 起点严格递增的章节列表，不凭空生成片头章节
+        """
+        chapters: dict[int, MediaServerChapter] = {}
+        for raw_start, raw_title in entries:
+            if isinstance(raw_start, bool) or not isinstance(raw_start, (int, float)):
+                continue
+            if (isinstance(raw_start, float) and not _isfinite(raw_start)) or raw_start < 0:
+                continue
+            start_ms = int(raw_start // units_per_ms)
+            if duration_ms and start_ms >= duration_ms:
+                continue
+            title = raw_title if isinstance(raw_title, str) else ""
+            if start_ms not in chapters or (title and not chapters[start_ms].title):
+                chapters[start_ms] = cls(start_ms=start_ms, title=title)
+        return [chapters[start] for start in sorted(chapters)]
+
+
 class MediaServerStreamInfo(BaseModel):
     """
     声明原生播放器使用的当前实例媒体流地址和外挂字幕。
@@ -244,16 +333,39 @@ class MediaServerStreamInfo(BaseModel):
 
     item_id: str = Field(description="已解析的媒体服务器条目标识")
     server: Optional[str] = Field(default=None, description="媒体服务器配置名称；单文件票据省略")
+    server_type: Optional[str] = Field(default=None, description="媒体服务器类型标识，例如 emby、jellyfin、plex")
     title: str = Field(description="媒体标题")
     content_url: str = Field(description="当前 MoviePilot 实例的媒体流地址")
+    strm_url: Optional[str] = Field(
+        default=None,
+        description="STRM 条目解析出的无内嵌凭据 HTTP(S) 客户端直链地址；普通文件或需代理鉴权流时为 None",
+    )
+    playback_routes: List[MediaServerPlaybackRoute] = Field(
+        default_factory=list,
+        description="按优先级排序的可选播放路由列表（STRM 直链、局域网/外网直连及 MoviePilot 后台中转兜底）",
+    )
     media_type: Literal["video", "audio"] = Field(default="video", description="播放器使用的媒体类型")
     artist: Optional[str] = Field(default=None, description="音乐表演者")
     album: Optional[str] = Field(default=None, description="音乐专辑")
     subtitles: List[MediaServerSubtitleTrack] = Field(default_factory=list, description="同目录或媒体服务器提供的外挂字幕")
+    chapters: List[MediaServerChapter] = Field(default_factory=list, description="当前播放版本的章节起点，按毫秒升序；无章节时为空列表")
     lyrics_url: Optional[str] = Field(default=None, description="当前实例的同名 LRC 歌词流地址")
     media_source_id: Optional[str] = Field(default=None, description="本次播放绑定的媒体源标识")
+    play_session_id: Optional[str] = Field(default=None, description="本次播放会话唯一标识，用于关联流请求与心跳上报")
+    progress_sync_mode: Optional[MediaServerSyncMode] = Field(
+        default=None,
+        description="当前媒体服务器对该用户的有效进度同步模式：session、userdata、scrobble 或 none",
+    )
     resume_position_ms: Optional[int] = Field(default=None, description="服务端记录的断点续播位置（毫秒）")
     duration_ms: Optional[int] = Field(default=None, description="媒体总时长（毫秒）")
+    danmaku_enabled: bool = Field(default=False, description="当前实例是否已启用弹幕代理服务")
+    series_name: Optional[str] = Field(default=None, description="所属剧集标题（电视剧/动漫单集）")
+    season_number: Optional[int] = Field(default=None, description="季号")
+    episode_number: Optional[int] = Field(default=None, description="集号")
+    year: Optional[int] = Field(default=None, description="发行或首播年份")
+    tmdb_id: Optional[str] = Field(default=None, description="TMDB 标识")
+    file_name: Optional[str] = Field(default=None, description="原始文件名（不含敏感目录路径）")
+    file_size: Optional[int] = Field(default=None, description="媒体文件字节大小（可选）")
 
 
 class MediaServerMediaStream(BaseModel):
@@ -290,7 +402,12 @@ class MediaServerMediaSource(BaseModel):
     size: Optional[int] = Field(default=None, description="文件字节大小")
     bitrate: Optional[int] = Field(default=None, description="整体码率（bps）")
     duration_ms: Optional[int] = Field(default=None, description="媒体源时长（毫秒）")
+    direct_url: Optional[str] = Field(
+        default=None,
+        description="媒体源为远端 HTTP(S) STRM 时的无凭据直链地址；本地文件源为 None",
+    )
     streams: List[MediaServerMediaStream] = Field(default_factory=list, description="包含的视频、音频与字幕轨道")
+    chapters: List[MediaServerChapter] = Field(default_factory=list, description="该播放版本单独提供的章节；未提供时为空列表")
 
 
 class MediaServerPerson(BaseModel):
@@ -303,6 +420,22 @@ class MediaServerPerson(BaseModel):
     role: Optional[str] = Field(default=None, description="饰演角色或职务说明")
     type: Optional[str] = Field(default=None, description="人员类型，例如 Actor、Director")
     image: Optional[str] = Field(default=None, description="已签名的头像图片地址")
+
+
+MediaServerRatingSource = Literal["imdb", "tmdb", "douban", "bangumi", "rottentomatoes", "community"]
+
+
+class MediaServerRatingItem(BaseModel):
+    """
+    媒体服务器返回的单个外部来源评分项。
+    """
+
+    source: MediaServerRatingSource = Field(description="评分来源标识")
+    value: float = Field(description="评分数值（十分制或百分制）")
+    scale: Literal["ten", "percent"] = Field(
+        default="ten",
+        description="评分量纲：ten 表示十分制（如 7.8），percent 表示百分制（如烂番茄 86%）",
+    )
 
 
 class MediaServerBrowseItem(BaseModel):
@@ -322,6 +455,7 @@ class MediaServerBrowseItem(BaseModel):
     year: Optional[Union[str, int]] = Field(default=None, description="发行或首播年份")
     premiere_date: Optional[str] = Field(default=None, description="首映或首播日期")
     rating: Optional[float] = Field(default=None, description="社区评分（0 至 10）")
+    critic_rating: Optional[float] = Field(default=None, description="影评人或烂番茄评分百分比（0 至 100）")
     duration_ms: Optional[int] = Field(default=None, description="时长（毫秒）")
     poster: Optional[str] = Field(default=None, description="已签名的海报主图地址")
     backdrop: Optional[str] = Field(default=None, description="已签名的背景横图地址")
@@ -333,6 +467,9 @@ class MediaServerBrowseItem(BaseModel):
     episode_number: Optional[int] = Field(default=None, description="集号")
     child_count: Optional[int] = Field(default=None, description="子条目数量，例如季数或集数")
     played: Optional[bool] = Field(default=None, description="当前用户是否已观看完成")
+    unplayed_count: Optional[int] = Field(
+        default=None, ge=0, description="当前查询用户在该剧集或季内已有且未看的集数；未知时为 None，不表示缺集数"
+    )
     played_percentage: Optional[float] = Field(default=None, description="观看进度百分比（0 至 100）")
     resume_position_ms: Optional[int] = Field(default=None, description="续播位置（毫秒）")
     use_cookies: Optional[bool] = Field(default=None, description="图片代理访问是否需要携带服务端 Cookie")
@@ -382,13 +519,15 @@ class MediaServerItemDetail(MediaServerBrowseItem):
     season_count: Optional[int] = Field(default=None, description="剧集总季数")
     episode_count: Optional[int] = Field(default=None, description="剧集或当前季总集数")
     media_sources: List[MediaServerMediaSource] = Field(default_factory=list, description="可播放的多版本及音轨字幕轨道列表")
+    chapters: List[MediaServerChapter] = Field(default_factory=list, description="条目默认播放版本的章节，按起点升序排列")
+    ratings: List[MediaServerRatingItem] = Field(default_factory=list, description="媒体服务器返回的多来源评分列表")
     play_url: Optional[str] = Field(default=None, description="媒体服务器网页跳转地址")
     can_play: bool = Field(default=False, description="当前条目是否支持直接发起播放")
 
 
 class MediaServerProgressReportRequest(BaseModel):
     """
-    客户端回传原生播放器播放进度的请求体。
+    客户端回传原生播放器播放进度与会话生命周期的请求体。
     """
 
     item_id: str = Field(description="正在播放的媒体服务器条目标识")
@@ -397,7 +536,86 @@ class MediaServerProgressReportRequest(BaseModel):
     position_ms: int = Field(default=0, ge=0, description="当前播放位置（毫秒）")
     duration_ms: Optional[int] = Field(default=None, ge=0, description="媒体总时长（毫秒）")
     is_paused: bool = Field(default=False, description="当前是否处于暂停状态")
-    state: Literal["playing", "paused", "stopped"] = Field(default="playing", description="回传事件状态")
+    state: Literal["started", "playing", "paused", "stopped"] = Field(
+        default="playing",
+        description="回传事件状态：started 起播、playing 播放中、paused 暂停中、stopped 停止",
+    )
+    event_name: Optional[MediaServerProgressEventName] = Field(
+        default=None,
+        description="细分播放事件名称，用于驱动 Emby 与 Jellyfin 的实时会话更新",
+    )
+    play_session_id: Optional[str] = Field(default=None, description="本次播放会话唯一标识")
+    client_id: Optional[str] = Field(default=None, description="客户端匿名安装设备标识，用于区分并发播放设备")
+    device_name: Optional[str] = Field(default=None, description="客户端设备展示名称，例如 iPhone 16 Pro")
+    platform: Optional[Literal["iOS", "Android", "HarmonyOS", "Web"]] = Field(
+        default=None,
+        description="客户端所属平台标识",
+    )
+    app_version: Optional[str] = Field(default=None, description="客户端应用版本号")
+    play_method: Literal["DirectPlay", "DirectStream", "Transcode"] = Field(
+        default="DirectPlay",
+        description="媒体流播放方式，默认直放 DirectPlay",
+    )
+    playback_time_ms: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="本次播放会话累计真实播放耗时（毫秒），供 Plex 与音乐记录使用",
+    )
+    audio_stream_index: Optional[int] = Field(default=None, ge=0, description="当前选中的服务端音轨序号")
+    subtitle_stream_index: Optional[int] = Field(default=None, ge=-1, description="当前选中的服务端字幕序号，-1 表示关闭")
+    seq: Optional[int] = Field(default=None, ge=0, description="同一播放会话内的单调递增事件序号，用于服务端防乱序")
+
+
+class MediaServerProgressReportResult(BaseModel):
+    """
+    播放进度与会话上报的执行回执。
+    """
+
+    reported: bool = Field(default=False, description="媒体服务器是否成功接收本次进度或状态更新")
+    mode: MediaServerProgressReportMode = Field(
+        default="unsupported",
+        description="本次实际采用的同步模式：session 实时会话、userdata 进度兜底、scrobble 音乐记录或 unsupported",
+    )
+    play_session_id: Optional[str] = Field(default=None, description="服务端确认的本次播放会话标识")
+    needs_account_bind: bool = Field(
+        default=False,
+        description="是否建议用户在个人设置中绑定或重新绑定媒体服务器账号以启用实时正在播放会话",
+    )
+    detail: Optional[str] = Field(default=None, description="面向诊断或提示的中文说明")
+
+
+class MediaServerAccountBinding(BaseModel):
+    """
+    当前用户与单个媒体服务器实例的账号绑定及同步能力状态，不含任何令牌或密码。
+    """
+
+    server: str = Field(description="媒体服务器配置名称")
+    server_type: str = Field(description="媒体服务器类型标识，例如 emby、jellyfin、plex")
+    sync_mode: MediaServerSyncMode = Field(
+        description="当前生效的同步模式：session 实时会话、userdata 仅进度同步、scrobble 音乐记录或 none",
+    )
+    supports_binding: bool = Field(description="是否支持为当前用户单独绑定媒体服务器账号令牌")
+    bound: bool = Field(description="当前用户是否已存在有效的绑定凭据")
+    status: MediaServerBindingStatus = Field(
+        description="绑定状态：bound 已绑定、invalid 凭据失效、unbound 未绑定、builtin 内置用户态、unsupported 暂不支持",
+    )
+    remote_username: Optional[str] = Field(default=None, description="已绑定的媒体服务器侧用户名")
+    source: Optional[Literal["manual", "auxiliary_auth"]] = Field(
+        default=None,
+        description="凭据来源：manual 手动绑定，auxiliary_auth 登录辅助认证自动捕获",
+    )
+    updated_at: Optional[int] = Field(default=None, description="凭据最近更新的 Unix 秒级时间戳")
+
+
+class MediaServerAccountBindRequest(BaseModel):
+    """
+    当前用户绑定媒体服务器账号令牌的请求体，密码仅用于一次性换取令牌且不落库。
+    """
+
+    server: str = Field(min_length=1, max_length=120, description="目标媒体服务器配置名称")
+    username: Optional[str] = Field(default=None, max_length=200, description="媒体服务器登录用户名或邮箱")
+    password: Optional[str] = Field(default=None, max_length=200, description="媒体服务器登录密码，仅用于一次性验证换取令牌")
+    token: Optional[str] = Field(default=None, max_length=512, description="可选直接访问令牌（主要用于 Plex 用户令牌绑定）")
 
 
 class MediaServerMusicStreamRequest(BaseModel):
@@ -537,6 +755,11 @@ class MediaServerPlayItem(BaseModel):
     subtitle: Optional[str] = Field(default=None, description="副标题")
     year: Optional[Union[str, int]] = Field(default=None, description="发行年份")
     type: Optional[str] = Field(default=None, description="类型标识")
+    item_type: Optional[str] = Field(default=None, description="媒体服务器条目范围：Movie、Series、Season、Episode 等")
+    played: Optional[bool] = Field(default=None, description="当前查询用户是否已看完；未提供或无法确定时为 None")
+    unplayed_count: Optional[int] = Field(
+        default=None, ge=0, description="当前用户在该剧集或季内已有且未看的集数；未知时为 None，不表示缺集数"
+    )
     image: Optional[str] = Field(default=None, description="图片")
     link: Optional[str] = Field(default=None, description="链接")
     percent: Optional[float] = Field(default=None, description="播放进度百分比")

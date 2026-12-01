@@ -1104,8 +1104,9 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         """
         收集插件声明的 HTTP 接口。
 
-        记录包含 path、endpoint、methods、summary、description 和 allow_anonymous，
-        供宿主统一装配路由和访问控制。
+        仅补充插件实例路径并包装端点，不自动添加认证字段。插件显式声明的 auth、
+        allow_anonymous 等扩展字段原样保留，由宿主统一装配路由和访问控制，
+        不可直接转发给 FastAPI；未声明 auth 时由宿主默认使用 API 密钥认证。
 
         :param pid: 限定的插件实例标识；为 None 时收集全部运行插件
         :return: 插件接口声明列表
@@ -1247,6 +1248,24 @@ class PluginManager(ConfigReloadMixin, metaclass=Singleton):
         获取插件仪表盘。
         """
         return self._plugin_projection().dashboard(pid, key, user_agent)
+
+    def get_plugin_widget_meta(self) -> List[Dict[str, Any]]:
+        """
+        获取所有已启用插件的桌面小组件元信息。
+
+        :return: 插件桌面小组件声明与仪表板兜底目录
+        """
+        return self._plugin_projection().widget_metadata()
+
+    def get_plugin_widget_data(self, pid: str, key: str = "") -> Optional[Dict[str, Any]]:
+        """
+        获取指定插件桌面小组件的数据快照。
+
+        :param pid: 运行态插件标识
+        :param key: 插件内小组件或仪表板键名
+        :return: 小组件原始数据字典；无内容时返回 None
+        """
+        return self._plugin_projection().widget_data(pid, key)
 
     def get_plugin_attr(self, pid: str, attr: str) -> Any:
         """

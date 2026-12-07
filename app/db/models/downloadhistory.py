@@ -7,7 +7,7 @@
 import time
 from typing import Any, List, Optional, Self
 
-from sqlalchemy import JSON, ColumnElement, Index, Integer, String, delete, func, select, update
+from sqlalchemy import JSON, ColumnElement, Index, Integer, String, delete, exists, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import InstrumentedAttribute, Mapped, Session, mapped_column
 
@@ -63,6 +63,10 @@ class DownloadHistory(Base):
     userid: Mapped[Optional[str]] = mapped_column(String)
     # 下载用户名/插件名
     username: Mapped[Optional[str]] = mapped_column(String)
+    # 认证入口写入的账号归属，历史记录或系统下载可为空。
+    owner_identity: Mapped[Optional[str]] = mapped_column(String(32))
+    # 下载器中的标签可证明当前任务来自这次提交。
+    task_reference: Mapped[Optional[str]] = mapped_column(String(64), index=True, unique=True)
     # 下载渠道
     channel: Mapped[Optional[str]] = mapped_column(String)
     # 创建时间
@@ -88,6 +92,7 @@ class DownloadHistory(Base):
         media_identity_constraint("downloadhistory"),
         Index('ix_downloadhistory_download_hash_date', 'download_hash', 'date'),
         Index('ix_downloadhistory_date_id', 'date', 'id'),
+        Index('ix_downloadhistory_owner_date_id', 'owner_identity', 'date', 'id'),
         Index('ix_downloadhistory_media_identity', 'media_source', 'media_id'),
     )
 
@@ -103,6 +108,7 @@ class DownloadHistory(Base):
             select(DownloadHistory)
             .where(DownloadHistory.download_hash == download_hash)
             .order_by(DownloadHistory.date.desc(), DownloadHistory.id.desc())
+            .limit(1)
         ).scalars().first()
         return history
 
@@ -181,7 +187,8 @@ class DownloadHistory(Base):
 
     @classmethod
     async def async_list_by_page(
-        cls, db: AsyncSession, page: int = 1, count: int = 30, *, username: str | None = None,
+        cls, db: AsyncSession, page: int = 1, count: int = 30,
+        *, username: str | None = None, owner_identity: str | None = None,
     ) -> list[Self]:
         """
         异步按时间和主键倒序分页读取下载历史。
@@ -189,6 +196,8 @@ class DownloadHistory(Base):
         statement = select(cls)
         if username is not None:
             statement = statement.where(cls.username == username)
+        if owner_identity is not None:
+            statement = statement.where(cls.owner_identity == owner_identity)
         result = await db.execute(
             statement
             .order_by(cls.date.desc(), cls.id.desc())
@@ -216,13 +225,17 @@ class DownloadHistory(Base):
         return list(result.scalars().all())
 
     @classmethod
-    async def async_count(cls, db: AsyncSession, *, username: str | None = None) -> int:
+    async def async_count(
+        cls, db: AsyncSession, *, username: str | None = None, owner_identity: str | None = None,
+    ) -> int:
         """
         异步统计下载历史总数，空表返回零。
         """
         statement = select(func.count(cls.id))
         if username is not None:
             statement = statement.where(cls.username == username)
+        if owner_identity is not None:
+            statement = statement.where(cls.owner_identity == owner_identity)
         result = await db.execute(statement)
         count: int = result.scalar()
         return count
@@ -358,7 +371,7 @@ class DownloadHistory(Base):
         ids = db.execute(
             select(cls.id)
             .where(cls.date < before_time)
-            .order_by(cls.id.asc())
+            .order_by(cls.date.asc(), cls.id.asc())
             .limit(limit)
         ).scalars().all()
         if not ids:
@@ -410,9 +423,10 @@ class DownloadFiles(Base):
         """
         按完整路径返回最新记录，或在 all_files 为真时返回全部记录。
         """
-        result = db.execute(
-            select(cls).where(cls.fullpath == fullpath).order_by(cls.id.desc())
-        ).scalars()
+        statement = select(cls).where(cls.fullpath == fullpath).order_by(cls.id.desc())
+        if not all_files:
+            statement = statement.limit(1)
+        result = db.execute(statement).scalars()
         files: list[Self] | Self | None = list(result.all()) if all_files else result.first()
         return files
 
@@ -444,13 +458,14 @@ class DownloadFiles(Base):
         downloadfiles 没有时间字段，无法安全地按时间直接裁剪，
         因此只清理明确失去父记录的孤儿数据。
         """
+        parent_exists = exists(
+            select(DownloadHistory.id).where(
+                DownloadHistory.download_hash == cls.download_hash
+            )
+        )
         ids = db.execute(
             select(cls.id)
-            .outerjoin(
-                DownloadHistory,
-                DownloadHistory.download_hash == cls.download_hash,
-            )
-            .where(DownloadHistory.id.is_(None))
+            .where(~parent_exists)
             .order_by(cls.id.asc())
             .limit(limit)
         ).scalars().all()

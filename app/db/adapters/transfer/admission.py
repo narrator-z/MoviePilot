@@ -182,9 +182,17 @@ class TransactionalTransferAdmissionRepository:
             src_path: str,
             planning_input: TransferPlanningInput,
             replace_inactive: bool = False,
+            legacy_storages: tuple[str, ...] = (),
     ) -> TransferAdmission:
         """
-        幂等持久化准入；显式重做可放弃无有效租约且无历史绑定的旧任务及步骤。
+        幂等持久化准入；旧类型任务只参与首实例查重，不改其输入或身份。
+
+        :param storage: 新任务已经固定的实例身份
+        :param src_path: 源文件规范路径
+        :param planning_input: 新任务冻结的规划输入
+        :param replace_inactive: 显式重做时可替换无租约、无历史绑定的任务
+        :param legacy_storages: 由入口同一快照提供的首实例旧类型别名
+        :return: 已提交的新准入或原身份幂等结果
         """
         if not storage or not src_path:
             raise ValueError("整理任务的存储与源路径不能为空")
@@ -199,6 +207,13 @@ class TransactionalTransferAdmissionRepository:
             with self._session_factory() as session:
                 transaction = SqlAlchemyUnitOfWork(session)
                 try:
+                    for alias in dict.fromkeys(legacy_storages):
+                        if alias == storage:
+                            continue
+                        if replace_inactive:
+                            self._stage_inactive_replacement(session=session, storage=alias, src_path=src_path)
+                        elif TransferPendingOper(db=session).get_task_id_by_identity(storage=alias, src_path=src_path):
+                            raise TransferAdmissionConflictError("源文件已有持久整理任务，由原任务继续处理")
                     if replace_inactive:
                         self._stage_inactive_replacement(
                             session=session, storage=storage, src_path=src_path,
@@ -671,3 +686,70 @@ class TransactionalTransferAdmissionRepository:
             except Exception:
                 transaction.rollback()
                 raise
+
+    def cancel_unstarted_by_identity(
+            self,
+            *,
+            storage: str,
+            src_path: str,
+            owner_id: Optional[str] = None,
+    ) -> int:
+        """
+        取消并删除指定源文件的未开始持久整理任务。
+
+        :param storage: 源文件存储标识
+        :param src_path: 源文件规范路径
+        :param owner_id: 当前进程租约拥有者标识；传入时允许清理本进程排队中的未开始任务
+        :return: 实际删除的记录数
+        """
+        if not storage or not src_path:
+            return 0
+        with self._session_factory() as session:
+            transaction = SqlAlchemyUnitOfWork(session)
+            try:
+                deleted = TransferPendingOper(db=session).stage_cancel_unstarted_by_identity(
+                    storage=storage,
+                    src_path=src_path,
+                    owner_id=owner_id,
+                    now_time=self._format_lease_time(self._lease_now()),
+                )
+                transaction.commit()
+                return deleted
+            except Exception:
+                transaction.rollback()
+                raise
+
+    def cancel_all_unstarted(
+            self,
+            *,
+            owner_id: Optional[str] = None,
+    ) -> int:
+        """
+        批量取消并删除所有未开始外部副作用的持久整理任务。
+
+        :param owner_id: 当前进程租约拥有者标识；传入时一并清理本进程已认领但未开始的任务
+        :return: 实际删除的记录数
+        """
+        with self._session_factory() as session:
+            transaction = SqlAlchemyUnitOfWork(session)
+            try:
+                deleted = TransferPendingOper(db=session).stage_cancel_all_unstarted(
+                    owner_id=owner_id,
+                    now_time=self._format_lease_time(self._lease_now()),
+                )
+                transaction.commit()
+                return deleted
+            except Exception:
+                transaction.rollback()
+                raise
+
+    def count_unclaimed_unstarted(self) -> int:
+        """
+        统计尚未被认领到内存队列的未开始持久整理任务数。
+
+        :return: 未认领且未开始的持久任务总数
+        """
+        with self._session_factory() as session:
+            return TransferPendingOper(db=session).count_unclaimed_unstarted(
+                now_time=self._format_lease_time(self._lease_now()),
+            )

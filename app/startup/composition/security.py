@@ -4,7 +4,7 @@
 
 from dataclasses import dataclass
 from functools import partial
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from app.adapters.web.security.access import (
     reset_superuser_token_payload_provider,
@@ -22,6 +22,7 @@ from app.application.security.auth import (
     validate_token_identity,
 )
 from app.application.security.authorization import ChannelAuthorizationService, configure_channel_authorization
+from app.application.security.mcpkey import McpKeyScopeFactory
 from app.application.security.passkey import (
     PASSKEY_CHALLENGE_TTL_SECONDS,
     PasskeyService,
@@ -33,6 +34,7 @@ from app.application.security.passkey import (
 from app.application.security.user import configure_user_lookups, reset_user_lookups
 from app.application.security.widget import WidgetScopeFactory
 from app.db.adapters.authorization import authorization_scope
+from app.db.adapters.mcpkey import mcp_key_scope
 from app.db.adapters.user import SqlAlchemyUserRepository
 from app.db.adapters.widget import widget_scope
 from app.db.oper.passkey import PassKeyOper
@@ -46,6 +48,10 @@ from app.startup.composition.context import (
     StandaloneRepositoryFactory,
 )
 from app.startup.composition.database import build_transactional_user_repository
+from app.startup.composition.webpush import configure_webpush_services, reset_webpush_services
+
+if TYPE_CHECKING:
+    from app.application.database import AsyncDatabaseExecutor
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,6 +65,7 @@ class SecurityComposition:
     :param system_config: 构造独立配置存储访问端口的工厂
     :param passkey: 构造独立通行密钥存储访问端口的工厂
     :param widget_scope: 创建小组件专用授权的独占短事务；为空时不开放
+    :param mcp_key_scope: 创建用户个人 MCP API 密钥授权的独占短事务；为空时不开放
     """
 
     user_repository: RepositoryFactory
@@ -67,6 +74,7 @@ class SecurityComposition:
     system_config: StandaloneRepositoryFactory
     passkey: StandaloneRepositoryFactory
     widget_scope: WidgetScopeFactory | None = None
+    mcp_key_scope: McpKeyScopeFactory | None = None
 
 
 def _backfill_superuser_setting(users: AuthUserRepository) -> None:
@@ -88,12 +96,17 @@ def _backfill_superuser_setting(users: AuthUserRepository) -> None:
     logger.info(f"已根据数据库超级管理员自动补全 SUPERUSER：{user.name}")
 
 
-def configure_security_services() -> SecurityComposition:
+def configure_security_services(executor: "AsyncDatabaseExecutor") -> SecurityComposition:
     """
     构造并登记认证、用户查询和 PassKey 服务。
+
+    :param executor: 当前进程共享的受管数据库执行器
     """
     users = build_transactional_user_repository()
-    configure_channel_authorization(ChannelAuthorizationService(partial(authorization_scope, SessionFactory)))
+    configure_webpush_services()
+    configure_channel_authorization(ChannelAuthorizationService(
+        partial(authorization_scope, SessionFactory), executor=executor,
+    ))
     _backfill_superuser_setting(users)
     configure_user_lookups(
         by_id=lambda user_id: build_transactional_user_repository().get_by_id(user_id),
@@ -122,6 +135,7 @@ def configure_security_services() -> SecurityComposition:
         system_config=SystemConfigOper,
         passkey=PassKeyOper,
         widget_scope=partial(widget_scope, SessionFactory),
+        mcp_key_scope=partial(mcp_key_scope, SessionFactory),
     )
 
 
@@ -137,6 +151,7 @@ def reset_security_services() -> None:
     """
     按发布逆序撤销认证、用户查询和 PassKey 服务。
     """
+    reset_webpush_services()
     configure_channel_authorization(None)
     reset_passkey_service()
     reset_passkey_challenge_cache()

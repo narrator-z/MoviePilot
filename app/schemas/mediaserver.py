@@ -298,21 +298,32 @@ class MediaServerChapter(BaseModel):
     start_ms: int = Field(ge=0, description="章节起点，单位为毫秒，从零开始")
     title: str = Field(default="", description="原始章节标题；为空时由客户端显示章节序号")
     image_url: Optional[str] = Field(default=None, description="可选的安全章节缩略图地址；当前未提供时为 None")
+    image_index: Optional[int] = Field(
+        default=None,
+        exclude=True,
+        description="上游章节图片索引，仅用于服务端构造代理地址，不对外输出",
+    )
 
     @classmethod
     def from_entries(
-        cls, entries: list[tuple[Any, Any]], *, units_per_ms: int = 1, duration_ms: Optional[int] = None
+        cls,
+        entries: list[tuple[Any, ...]],
+        *,
+        units_per_ms: int = 1,
+        duration_ms: Optional[int] = None,
     ) -> list["MediaServerChapter"]:
         """
         规范化上游章节，丢弃无效时间和片尾之外的记录，排序并合并相同起点。
 
-        :param entries: 上游章节时间和原始标题对，不修改输入
+        :param entries: 上游章节时间和原始标题对，可附加第三个元素表示章节图片索引
         :param units_per_ms: 每毫秒对应的上游时间单位数，Emby ticks 使用 10000
         :param duration_ms: 当前版本时长；未知时不裁剪结束边界
         :return: 起点严格递增的章节列表，不凭空生成片头章节
         """
         chapters: dict[int, MediaServerChapter] = {}
-        for raw_start, raw_title in entries:
+        for entry in entries:
+            raw_start, raw_title = entry[0], entry[1]
+            raw_image_index = entry[2] if len(entry) > 2 else None
             if isinstance(raw_start, bool) or not isinstance(raw_start, (int, float)):
                 continue
             if (isinstance(raw_start, float) and not _isfinite(raw_start)) or raw_start < 0:
@@ -321,8 +332,13 @@ class MediaServerChapter(BaseModel):
             if duration_ms and start_ms >= duration_ms:
                 continue
             title = raw_title if isinstance(raw_title, str) else ""
+            image_index = (
+                int(raw_image_index)
+                if isinstance(raw_image_index, int) and not isinstance(raw_image_index, bool) and raw_image_index >= 0
+                else None
+            )
             if start_ms not in chapters or (title and not chapters[start_ms].title):
-                chapters[start_ms] = cls(start_ms=start_ms, title=title)
+                chapters[start_ms] = cls(start_ms=start_ms, title=title, image_index=image_index)
         return [chapters[start] for start in sorted(chapters)]
 
 
@@ -408,6 +424,19 @@ class MediaServerMediaSource(BaseModel):
     )
     streams: List[MediaServerMediaStream] = Field(default_factory=list, description="包含的视频、音频与字幕轨道")
     chapters: List[MediaServerChapter] = Field(default_factory=list, description="该播放版本单独提供的章节；未提供时为空列表")
+
+
+class MediaServerPartItem(BaseModel):
+    """
+    分卷作品中可独立播放的一段，使用自己的条目标识读取流、轨道和播放进度。
+    """
+
+    item_id: str = Field(description="该分段自身的媒体服务器条目标识")
+    index: int = Field(ge=1, description="从 1 开始的播放顺序，首段为 1")
+    name: Optional[str] = Field(default=None, description="服务端提供的分段名称")
+    duration_ms: Optional[int] = Field(default=None, description="该分段时长（毫秒）；未提供时为 None")
+    path: Optional[str] = Field(default=None, description="服务端提供的分段文件路径；含服务端密钥或内嵌账号密码的远端地址不返回")
+    media_source_id: Optional[str] = Field(default=None, description="该分段自身的默认媒体源标识；未提供时由播放接口选择")
 
 
 class MediaServerPerson(BaseModel):
@@ -519,6 +548,11 @@ class MediaServerItemDetail(MediaServerBrowseItem):
     season_count: Optional[int] = Field(default=None, description="剧集总季数")
     episode_count: Optional[int] = Field(default=None, description="剧集或当前季总集数")
     media_sources: List[MediaServerMediaSource] = Field(default_factory=list, description="可播放的多版本及音轨字幕轨道列表")
+    part_count: Optional[int] = Field(default=None, ge=1, description="服务端报告的当前条目总分卷数，包含首段；未提供或无效时为 None")
+    parts: List[MediaServerPartItem] = Field(
+        default_factory=list,
+        description="当前条目的完整分卷队列，含首段并按服务端顺序排列；单文件或分卷查询不可用时为空",
+    )
     chapters: List[MediaServerChapter] = Field(default_factory=list, description="条目默认播放版本的章节，按起点升序排列")
     ratings: List[MediaServerRatingItem] = Field(default_factory=list, description="媒体服务器返回的多来源评分列表")
     play_url: Optional[str] = Field(default=None, description="媒体服务器网页跳转地址")

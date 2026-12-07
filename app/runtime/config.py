@@ -418,7 +418,7 @@ class ConfigModel(BaseModel):
     TMDB_IMAGE_DOMAIN: str = Field(default="image.tmdb.org", description='TMDB图片地址')
     TMDB_API_DOMAIN: str = Field(default="api.themoviedb.org", description='TMDB API地址')
     TMDB_LOCALE: str = Field(default="zh", description='TMDB元数据语言')
-    EMPTY_RESULT_CACHE_TTL: int = Field(default=30 * 60, description='TMDB空结果缓存独立过期时间（秒），故障期间产生的空响应快速过期，故障自愈后可自然恢复')
+    EMPTY_RESULT_CACHE_TTL: int = Field(default=2 * 60 * 60, description='TMDB空结果缓存独立过期时间（秒），需长于 RSS 订阅刷新间隔以免每轮刷新都重新确认同一批未命中，同时让故障期间产生的空响应在数小时内自然恢复')
     TMDB_SCRAP_ORIGINAL_IMAGE: bool = Field(default=False, description='刮削使用TMDB原始语种图片')
     TMDB_API_KEY: str = Field(default="db55323b8d3e4154498498a75642b381", description='TMDB 接口访问密钥')
 
@@ -614,11 +614,14 @@ class ConfigModel(BaseModel):
     SEARCH_MULTIPLE_NAME: bool = Field(default=False, description='搜索多个名称')
     MAX_SEARCH_NAME_LIMIT: int = Field(default=3, description='最大搜索名称数量')
     SEARCH_RESOURCE_PAGES: int = Field(default=1, description='搜索资源获取页数')
+    APP_RESOURCE_SEARCH_ENABLE: bool = Field(
+        default=True,
+        description='APP 是否开启资源搜索及站点相关功能；关闭后客户端隐藏站点、资源搜索、搜索设置与更多页下载入口',
+    )
 
     # 下载配置
     TORRENT_TAG: str = Field(default="MOVIEPILOT", description='种子标签')
     DOWNLOAD_SUBTITLE: bool = Field(default=True, description='下载站点字幕')
-    AUTO_DOWNLOAD_USER: Optional[str] = Field(default=None, description='交互搜索自动下载用户ID，使用,分割')
     DOWNLOAD_TMPEXT: list[str] = Field(default_factory=lambda: [".!qb", ".part"], description='下载器临时文件后缀')
 
     # 目录监控配置
@@ -714,8 +717,11 @@ class ConfigModel(BaseModel):
     )
 
     # 个性化
-    WALLPAPER: str = Field(default="", description='登录页面壁纸来源：空字符串表示无壁纸，另支持 tmdb/bing/mediaserver/customize/static')
-    WALLPAPER_ROTATION_INTERVAL: int = Field(default=15, description='壁纸轮换间隔（秒），0 表示不轮换')
+    WALLPAPER: str = Field(
+        default="tmdb",
+        description='壁纸来源：默认 tmdb（用于登录页与深色玻璃主界面），空字符串表示无壁纸，另支持 bing/mediaserver/customize/static',
+    )
+    WALLPAPER_ROTATION_INTERVAL: int = Field(default=60, description='壁纸轮换间隔（秒），默认 60，0 表示不轮换')
     WALLPAPER_IMAGE_URL: Optional[str] = Field(default=None, description='静态壁纸地址，可使用前端可访问的本地路径或 URL')
     CUSTOMIZE_WALLPAPER_API_URL: Optional[str] = Field(default=None, description='自定义壁纸api地址')
 

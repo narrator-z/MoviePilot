@@ -446,3 +446,15 @@ vulnerabilities:
       - pkg:deb/debian/nginx-common
     expired_at: 2027-01-15
     statement: nginx/nginx-common (HIGH) are pulled in via the pinned Debian 13.7 base image; the fixed build is not yet adopted by the base image tag we pin. Suppressed pending the next base-image refresh, consistent with the other Debian base-image package exemptions in this file. Reassess when this exception expires.
+
+  # v3.0.91 supply-chain drift (2026-12): CVE-2026-144304 is the CVE-tracked counterpart of the
+  # emSign root-certificate removal already ignored as GHSA-6q48-6c7w-9gw2 (same certifi 2026.6.17
+  # base-image system-pip copy). Trivy matches ignore rules by id, so the CVE id needs its own entry.
+  - id: CVE-2026-144304
+    paths:
+      - Python
+    purls:
+      - pkg:pypi/certifi@2026.6.17
+      - pkg:pypi/certifi
+    expired_at: 2027-01-15
+    statement: certifi 2026.6.17 comes from the pinned base image system pip; the project lockfile already pins a patched certifi (2026.10.19, above the 2026.10.18 fix) carrying the emSign root-certificate removal. MoviePilot outbound TLS verification uses the locked dependency, not the base-image system copy, so the affected code path is not reachable. This is the CVE-tracked counterpart of the already-ignored GHSA-6q48-6c7w-9gw2; Trivy matches ignore rules by id, so both ids need an entry. Suppressed pending the next base-image refresh. Reassess when this exception expires.

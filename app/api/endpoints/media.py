@@ -12,9 +12,9 @@ from pydantic import BeforeValidator, ValidationError
 from app.adapters.web.security.access import verify_apitoken, verify_token
 from app.api.context import get_classification_runtime
 from app.api.dependencies.auth import (
-    get_current_active_manage_user,
     get_current_active_user,
     get_current_active_user_async,
+    require_web_operation,
 )
 from app.api.dependencies.history import get_mediaserver_query_service
 from app.api.dependencies.subscription import get_subscription_query_service
@@ -45,6 +45,7 @@ from app.domain.media import is_music_media_source, normalize_music_type, parse_
 from app.domain.meta.metabase import MetaBase
 from app.domain.meta.metamusic import MetaMusic
 from app.domain.metainfo import MetaInfo, MetaInfoPath
+from app.runtime.features import media_enabled, music_enabled
 from app.schemas.category import CategoryConfig as _SchemaCategoryConfig
 from app.schemas.category import MediaCategoryMap as _SchemaMediaCategoryMap
 from app.schemas.context import Context as _SchemaContext
@@ -324,6 +325,9 @@ def _registered_media_sources() -> list[_SchemaMediaSourceInfo]:
             continue
         result.append(source)
         seen.add(source.media_source)
+    if not music_enabled():
+        result = [source.model_copy(update={"media_types": kinds}) for source in result
+                  if (kinds := [kind for kind in source.media_types if media_enabled(kind)])]
     return result
 
 
@@ -755,7 +759,7 @@ def scrape(
         Optional[str],
         Query(description="TMDB 剧集组编号，用于按指定季集顺序识别电视剧"),
     ] = None,
-    _: object = Depends(get_current_active_manage_user),
+    _: object = Depends(require_web_operation("media.scrape")),
 ) -> Any:
     """
     按请求级媒体身份、剧集组和音乐实体设置刮削单项媒体；会覆盖目标目录的图片和 NFO，与文件管理一样要求管理权限。

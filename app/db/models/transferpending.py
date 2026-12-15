@@ -4,6 +4,7 @@
 会话及事务由调用方管理，本模块不负责提交或回滚。
 """
 
+from collections.abc import Sequence
 from datetime import datetime
 from typing import Any, List, Optional, cast
 from uuid import uuid4
@@ -269,6 +270,28 @@ class TransferPending(Base):
         return cast(Optional[str], db.scalar(select(cls.task_id).where(
             cls.storage == storage, cls.src_path == src_path,
         )))
+
+    @classmethod
+    def has_torrent_tasks(cls, db: Session, *, download_hash: str, downloader: Optional[str]) -> bool:
+        """
+        从冻结规划输入匹配种子身份，确认是否仍有文件未成功结算。
+
+        成功结算会原子删除登记；因此任何剩余状态都阻止已整理标签，不能仅检查可回放状态。
+        未指定实例的旧输入保守匹配同 Hash，查询不要求其余规划字段或检查点可以投影。
+
+        :param db: 调用方拥有的数据库会话
+        :param download_hash: 下载任务的 Hash
+        :param downloader: 下载器实例名称；None 表示不限实例
+        :return: 任意匹配的持久任务存在时为 True
+        """
+        options = cls.planning_input["options"]
+        statement = select(cls.task_id).where(options["download_hash"].as_string() == download_hash)
+        if downloader is not None:
+            statement = statement.where(or_(
+                options["downloader"].as_string() == downloader,
+                options["downloader"].as_string().is_(None),
+            ))
+        return db.scalar(statement.limit(1)) is not None
 
     @classmethod
     def list_claimable_candidates(
@@ -940,6 +963,52 @@ class TransferPending(Base):
             ),
             execution_options={"synchronize_session": False},
         )
+
+    @classmethod
+    def heartbeat_batch(
+            cls,
+            db: Session,
+            *,
+            owner_id: str,
+            leases: Sequence[tuple[str, str]],
+            now_time: str,
+            lease_expires_at: str,
+    ) -> set[str]:
+        """
+        在调用方单个事务内按拥有者与令牌批量续期未过期整理任务租约。
+
+        :param db: 数据库会话
+        :param owner_id: 当前整理进程标识
+        :param leases: 待续期的 ``(task_id, lease_token)`` 序列
+        :param now_time: 当前 UTC 时间
+        :param lease_expires_at: 新租约到期时间
+        :return: 本次成功续期的任务标识集合
+        """
+        if not owner_id or not leases or not now_time or not lease_expires_at:
+            return set()
+        renewed: set[str] = set()
+        for task_id, lease_token in leases:
+            if not task_id or not lease_token:
+                continue
+            updated = execute_dml(
+                db,
+                update(cls)
+                .where(
+                    cls.task_id == task_id,
+                    cls.lease_owner == owner_id,
+                    cls.lease_token == lease_token,
+                    cls.lease_expires_at.is_not(None),
+                    cls.lease_expires_at > now_time,
+                )
+                .values(
+                    lease_expires_at=lease_expires_at,
+                    heartbeat_at=now_time,
+                ),
+                execution_options={"synchronize_session": False},
+            )
+            if updated:
+                renewed.add(task_id)
+        return renewed
 
     @classmethod
     def defer_planning(

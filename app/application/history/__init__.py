@@ -234,7 +234,7 @@ class DownloadHistoryWrite:
     :param episode_group: 当前媒体使用的剧集组标识
     :param custom_words: 该任务专用的自定义识别词
     :param owner_identity: 经认证的不可变账号身份
-    :param task_reference: 与本次下载器提交绑定的不透明标识
+    :param task_reference: 仅在内部保存的新建任务提交标识，不写入下载器标签
     """
 
     path: str
@@ -372,9 +372,18 @@ class DownloadHistoryQueryPort(Protocol):
         """
         ...
 
-    def get_owned_tasks(self, owner_identity: str, references: list[str]) -> dict[str, DownloadHistorySnapshot]:
+    def get_owned_tasks(
+        self, owner_identity: str, tasks: list[tuple[str, str]],
+    ) -> dict[tuple[str, str], DownloadHistorySnapshot | None]:
         """
-        按已认证账号及下载器当前提交标识读取绑定的下载历史。
+        从内部绑定表读取每个下载器任务最近一次新建时绑定的账号归属。
+
+        复用或追加已有任务不改变原归属；同一下载器再次新建同 Hash 任务时以新记录为准，
+        包括没有账号归属的新任务。旧版带提交标识的记录继续有效，标签不参与授权。
+
+        :param owner_identity: 经认证的稳定账号身份；为空时不查询
+        :param tasks: 当前任务的下载器名称与 Hash 对；为空时不查询
+        :return: 本人任务到历史快照的映射；历史已清理时值为空，绑定仍有效
         """
         ...
 
@@ -493,6 +502,31 @@ class AsyncDownloadHistoryQueryRepository(Protocol):
     """
     下载历史只读用例需要的最小异步持久化端口。
     """
+
+    async def async_template_page(
+        self, *, page: int = 1, count: int = 20, media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[list[DownloadHistorySnapshot], int]:
+        """
+        管理员通知选择器在数据库分页前按媒体身份合并，只返回每组最新记录。
+
+        :param page: 从一开始的页码
+        :param count: 每页记录上限
+        :param media_type: 电影、电视剧或音乐；省略表示全部
+        :param keyword: 标题或种子名的字面包含检索
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 当前页的会话外快照和去重后的精确总数
+        """
+        ...
+
+    async def async_get(self, history_id: int) -> Optional[DownloadHistorySnapshot]:
+        """
+        按稳定主键读取单条历史。
+
+        :param history_id: 下载历史主键
+        :return: 历史快照；不存在时为空
+        """
+        ...
 
     async def async_list_by_page(
         self, page: int = 1, count: int = 30, *, username: str | None = None, owner_identity: str | None = None,
@@ -630,6 +664,32 @@ class HistoryQueryService:
         self._download_repository = download_repository
         self._transfer_repository = transfer_repository
 
+    async def list_template_records(
+        self, *, transfer: bool = False, page: int = 1, count: int = 20,
+        media_type: str | None = None, keyword: str | None = None,
+        latest_only: bool = False,
+    ) -> tuple[list[DownloadHistory | TransferHistory], int]:
+        """
+        管理员选择器查询合并后的下载或成功整理记录，不改变普通历史页。
+
+        :param transfer: 是否查询成功整理；否则查询下载历史
+        :param page: 从一开始的页码
+        :param count: 每页记录上限
+        :param media_type: 可选电影、电视剧或音乐筛选
+        :param keyword: 标题或下载种子名的字面包含检索
+        :param latest_only: 仅查询最新一条，结果总数为零或一
+        :return: 每组最新记录的公开 DTO 和去重后的总数
+        """
+        if transfer:
+            transfers, total = await self._transfer_repository.async_template_page(
+                page=page, count=count, media_type=media_type, keyword=keyword, latest_only=latest_only,
+            )
+            return [TransferHistory.model_validate(record) for record in transfers], total
+        downloads, total = await self._download_repository.async_template_page(
+            page=page, count=count, media_type=media_type, keyword=keyword, latest_only=latest_only,
+        )
+        return [DownloadHistory.model_validate(record) for record in downloads], total
+
     async def list_download(
         self,
         *,
@@ -644,6 +704,16 @@ class HistoryQueryService:
         filters = _download_filters(username, owner_identity)
         records = await self._download_repository.async_list_by_page(page, count, **filters)
         return [DownloadHistory.model_validate(record) for record in records]
+
+    async def get_download(self, history_id: int) -> Optional[DownloadHistory]:
+        """
+        按主键提供下载历史公开投影。
+
+        :param history_id: 下载历史主键
+        :return: 公开历史 DTO；不存在时为空
+        """
+        record = await self._download_repository.async_get(history_id)
+        return DownloadHistory.model_validate(record) if record else None
 
     async def count_download(self, *, username: str | None = None, owner_identity: str | None = None) -> int:
         """

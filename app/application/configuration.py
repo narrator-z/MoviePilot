@@ -8,7 +8,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, Optional, Protocol, TypeVar
+from urllib.parse import urlsplit
 
 from app.application.database import AsyncDatabaseExecutor
 from app.schemas.common import JsonData
@@ -576,6 +577,23 @@ class ChainRuntimeConfig:
         normalized_path = file_path.removeprefix("/")
         return f"https://{self.tmdb_image_domain}/t/p/{file_size}/{normalized_path}"
 
+    def normalize_tmdb_image_url(self, image_url: str) -> str:
+        """
+        将外部完整 TMDB 图片地址应用到当前实例配置的图片域名。
+
+        :param image_url: 外部响应中的图片地址；仅改写 HTTP(S) 的 TMDB 官方主机
+        :return: 使用配置域名且保留协议、尺寸、路径、查询和片段的地址；其他来源或无效地址原样返回
+        """
+        try:
+            parsed = urlsplit(image_url)
+        except ValueError:
+            return image_url
+        if parsed.scheme not in {"http", "https"} or parsed.hostname not in {
+            "image.tmdb.org", "images.tmdb.org",
+        }:
+            return image_url
+        return parsed._replace(netloc=self.tmdb_image_domain).geturl()
+
 
 @dataclass(frozen=True, slots=True)
 class RuntimeConfiguration:
@@ -723,6 +741,10 @@ class SystemConfigService:
         """
         在写入和配置事件发布前返回同一份规范化配置值。
         """
+        if key in (SystemConfigKey.NotificationTemplates, SystemConfigKey.NotificationTemplates.value):
+            from app.application.messaging.template.render import validate_templates
+
+            value = validate_templates(value)
         if self._value_normalizer is None:
             return value
         return self._value_normalizer(key, value)
@@ -772,12 +794,28 @@ class SystemConfigService:
         :param mutation: 根据最新值返回业务结果和新值的纯变更回调
         :return: 事务提交后返回变更回调的业务结果
         """
-        def apply(_session: Any, current: Any) -> tuple[T, Any]:
+        result, _ = self.update_atomically_with_normalized_value(key, mutation)
+        return result
+
+    def update_atomically_with_normalized_value(
+        self,
+        key: Any,
+        mutation: Callable[[Any], tuple[T, Any]],
+    ) -> tuple[T, Any]:
+        """
+        在同一短事务中返回业务结果及确切提交的新配置值。
+
+        :param key: 系统配置键
+        :param mutation: 根据事务内旧值返回业务结果和待规范化的新值
+        :return: 业务结果及交给持久化端口的规范化值
+        """
+        def apply(_session: Any, current: Any) -> tuple[tuple[T, Any], Any]:
             """
-            把不暴露数据库会话的应用层 mutation 适配到底层原子仓储。
+            在写锁内规范化候选值，使提交与变更结果使用同一份配置。
             """
             result, value = mutation(current)
-            return result, self.normalize_value(key, value)
+            normalized = self.normalize_value(key, value)
+            return (result, normalized), normalized
 
         return self._writer.update_atomically(key, apply)
 
@@ -793,9 +831,24 @@ class SystemConfigService:
         :param mutation: 根据最新值返回业务结果和新值的纯变更回调
         :return: 事务提交后返回变更回调的业务结果
         """
+        result, _ = await self.async_update_atomically_with_normalized_value(key, mutation)
+        return result
+
+    async def async_update_atomically_with_normalized_value(
+        self,
+        key: Any,
+        mutation: Callable[[Any], tuple[T, Any]],
+    ) -> tuple[T, Any]:
+        """
+        在线程化短事务内更新配置并返回规范化的提交值。
+
+        :param key: 系统配置键
+        :param mutation: 根据事务内旧值返回业务结果和待规范化的新值
+        :return: 业务结果及交给持久化端口的规范化值
+        """
         if self._async_executor is None:
             raise RuntimeError("系统配置异步数据库执行端口尚未配置")
-        return cast(T, await self._async_executor.run(partial(self.update_atomically, key, mutation)))
+        return await self._async_executor.run(partial(self.update_atomically_with_normalized_value, key, mutation))
 
     async def async_publish_committed_change(self, key: SystemConfigKey) -> None:
         """

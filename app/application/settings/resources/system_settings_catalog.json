@@ -966,6 +966,11 @@
       "group": "music",
       "source_file": "app/runtime/config.py"
     },
+    "MUSIC_ENABLE": {
+      "description": "启用音乐功能；关闭后隐藏音乐入口及设置并停止音乐业务，纯音乐站点访问由 MUSIC_SITE_ACCESS_ENABLE 控制，保留已有配置与数据",
+      "group": "music",
+      "source_file": "app/runtime/config.py"
+    },
     "MUSIC_LOCAL_COVER_ENABLE": {
       "description": "是否同步整理同目录音乐封面，并在在线封面不可用时用于内嵌回退",
       "group": "music",
@@ -994,6 +999,11 @@
     "MUSIC_RENAME_FORMAT": {
       "description": "音乐重命名格式",
       "group": "transfer",
+      "source_file": "app/runtime/config.py"
+    },
+    "MUSIC_SITE_ACCESS_ENABLE": {
+      "description": "音乐功能关闭后是否保留纯音乐站点访问，用于签到、账号状态刷新等站点维护；默认关闭，不启用音乐搜索、订阅、下载或整理",
+      "group": "music",
       "source_file": "app/runtime/config.py"
     },
     "MUSIC_TRACK_MATCH": {
@@ -1563,6 +1573,16 @@
       "enum_name": "MountedLocalDiskDeleteEmptyDirs",
       "source_file": "app/schemas/types.py"
     },
+    "MusicIndexerSites": {
+      "description": "音乐资源搜索站点范围，留空时使用全部支持音乐的启用站点",
+      "enum_name": "MusicIndexerSites",
+      "source_file": "app/schemas/types.py"
+    },
+    "MusicRssSites": {
+      "description": "音乐订阅站点范围，留空时使用全部支持音乐的启用站点",
+      "enum_name": "MusicRssSites",
+      "source_file": "app/schemas/types.py"
+    },
     "NativePasskeyInstanceUrls": {
       "description": "管理员在官方 App 中明确确认的原生通行密钥实例入口",
       "enum_name": "NativePasskeyInstanceUrls",
@@ -1584,7 +1604,7 @@
       "source_file": "app/schemas/types.py"
     },
     "NotificationTemplates": {
-      "description": "通知消息格式模板",
+      "description": "四场景通知文字模板对象；仅 title/text/rich_message，省略继承默认，空字符串清空；保存必须携带 expected_revision",
       "enum_name": "NotificationTemplates",
       "source_file": "app/schemas/types.py"
     },

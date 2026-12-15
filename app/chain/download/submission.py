@@ -29,7 +29,6 @@ from app.application.download.admission import (
     subscription_download_label,
     verify_download_authorization,
 )
-from app.application.download.tasks import TASK_REFERENCE_PREFIX
 from app.application.history import get_download_owner, scoped_download_owner
 from app.application.site.protocol import is_expiring_download_url, torrent_resource_identity
 
@@ -58,9 +57,9 @@ from app.domain.metainfo import MetaInfo
 from app.foundation.url import UrlUtils, url_origin_for_log
 from app.runtime.cache import FileCache
 from app.runtime.events import eventmanager
+from app.runtime.features import media_enabled
 from app.runtime.locks import downloader_task_locks
 from app.runtime.log import logger
-from app.runtime.settings import get_runtime_setting
 from app.schemas.common import JsonData
 from app.schemas.download import (
     DownloadTaskAction,
@@ -1107,6 +1106,8 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
             同一种子已在下载器中、本次目标文件之前被取消选择时，按用户这次的明确要求重新选中；
             自动流程（订阅、工作流、插件）保持默认值 False，尊重之前的取消
         """
+        if not media_enabled(getattr(context.media_info, "type", None)) or not media_enabled(getattr(context.torrent_info, "category", None)):
+            return (None, "音乐功能已关闭") if return_detail else None
         owner_identity = get_download_owner()
         authorization = get_download_authorization()
         # 下载处理中的回调不能继承本次任务的归属或授权复核。
@@ -1456,11 +1457,9 @@ class DownloadSubmissionOwner(_DownloadResourceOwner):
         # 音乐尚无目录分类时仍提供稳定的下载器分类，不回写媒体的目录或元数据分类。
         if not category and prepared.media.type == MediaType.MUSIC:
             category = MediaType.MUSIC.value
-        task_reference = None
-        if owner_identity:
-            task_reference = f"{TASK_REFERENCE_PREFIX}{uuid4().hex}"
-            existing_label = label or get_runtime_setting("TORRENT_TAG")
-            label = ",".join(value for value in (existing_label, task_reference) if value)
+        # 提交标识只保存在内部历史与待确认记录中，不写入下载器标签。
+        # 无账号任务同样记录新建边界，避免同 Hash 重建后继承旧任务的归属。
+        task_reference = uuid4().hex
         resolved_hashes = (
             task_hashes
             if task_hashes is not None

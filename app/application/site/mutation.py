@@ -21,6 +21,7 @@ from app.application.subscription.contract import (
     SubscriptionReferenceStagingPort,
 )
 from app.application.subscription.delete import AsyncUnitOfWork
+from app.foundation.url import UrlUtils
 from app.schemas.common import JsonData
 from app.schemas.exception import SiteDomainConflictError
 from app.schemas.types import SystemConfigKey
@@ -91,16 +92,8 @@ class SyncSiteReferenceMutationService:
         在锁定的同步事实源中暂存 RSS 和订阅站点变化。
         """
         changes: dict[SystemConfigKey, JsonData] = {}
-        original_rss = self._configuration.get_for_update(SystemConfigKey.RssSites)
-        rss_sites = [
-            int(value)
-            for value in original_rss
-            if isinstance(value, int) and site_id != "*" and value != site_id
-        ] if isinstance(original_rss, list) else []
-        if rss_sites != (original_rss or []):
-            rss_payload = list[JsonData](rss_sites)
-            self._configuration.stage_set(SystemConfigKey.RssSites, rss_payload)
-            changes[SystemConfigKey.RssSites] = rss_payload
+        rss_sites = self._stage_rss(SystemConfigKey.RssSites, site_id, changes)
+        self._stage_rss(SystemConfigKey.MusicRssSites, site_id, changes)
 
         subscription_ids = []
         for subscription in self._subscriptions.list_for_reference_rewrite():
@@ -121,6 +114,23 @@ class SyncSiteReferenceMutationService:
             SiteReferenceMutation(tuple(rss_sites), tuple(subscription_ids)),
             changes,
         )
+
+    def _stage_rss(
+        self, key: SystemConfigKey, site_id: int | str, changes: dict[SystemConfigKey, JsonData],
+    ) -> list[int]:
+        """
+        在同一事务内清理一类订阅的站点引用，只发布发生变化的配置。
+        """
+        original = self._configuration.get_for_update(key)
+        retained = [
+            int(value) for value in original
+            if isinstance(value, int) and site_id != "*" and value != site_id
+        ] if isinstance(original, list) else []
+        if retained != (original or []):
+            payload = list[JsonData](retained)
+            self._configuration.stage_set(key, payload)
+            changes[key] = payload
+        return retained
 
 
 class SiteMutationCommand:
@@ -196,19 +206,31 @@ class SiteMutationCommand:
     async def update(
         self,
         payload: Mapping[str, JsonData],
+        *,
+        allow_origin_change: bool = True,
     ) -> SiteMutationResult:
         """
-        更新站点并在提交后发布完整的兼容事件载荷。
+        更新站点并在提交后发布兼容事件。
+
+        :param payload: 要写入的站点字段，未提供的凭据维持原值
+        :param allow_origin_change: 只有受信任的调用方可以更改已有站点的请求来源
+        :return: 校验或持久化结果
         """
         values = dict(payload)
         site_id = values.get("id")
-        if not isinstance(site_id, int) or not site_id or not await self._repository.get_by_id(site_id):
+        if not isinstance(site_id, int) or not site_id:
+            return SiteMutationResult(False, "站点不存在")
+        existing = await self._repository.get_by_id(site_id)
+        if not existing:
             return SiteMutationResult(False, "站点不存在")
 
-        raw_url = values.get("url")
+        raw_url = values["url"] if "url" in values else existing.url
         normalized_url = self._url_normalizer(
             raw_url.strip() if isinstance(raw_url, str) else ""
         )
+        # 不允许把脱敏表单保留的凭据随站点地址迁移到其他来源。
+        if not allow_origin_change and not UrlUtils.same_origin(existing.url, normalized_url):
+            return SiteMutationResult(False, "只有超级管理员可以更改站点来源")
         normalized_domain = self._domain_extractor(normalized_url)
         values["url"] = normalized_url
         values["domain"] = normalized_domain

@@ -2,14 +2,14 @@
 提供工作流定义、运行状态和执行控制接口。
 """
 
-from typing import Any, List, Literal, Optional
+from typing import Any, List, Literal, Optional, cast
 
-from fastapi import Depends, Response
+from fastapi import Depends, HTTPException, Response, status
 
 from app.adapters.external.server import MoviePilotServerHelper
 from app.api.dependencies.auth import (
-    get_current_active_manage_user,
-    get_current_active_manage_user_async,
+    require_web_operation,
+    require_web_operation_async,
 )
 from app.api.dependencies.workflow import (
     get_workflow_definition_command,
@@ -40,6 +40,7 @@ from app.schemas.workflow import PluginWorkflowActionGroup as _SchemaPluginWorkf
 from app.schemas.workflow import Workflow as _SchemaWorkflow
 from app.schemas.workflow import WorkflowActionDefinition as _SchemaWorkflowActionDefinition
 from app.schemas.workflow import WorkflowShare as _SchemaWorkflowShare
+from app.schemas.workflow import WorkflowUpdate as _SchemaWorkflowUpdate
 
 router = ResponseAPIRouter()
 
@@ -51,9 +52,9 @@ router = ResponseAPIRouter()
     openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True},
 )
 async def list_workflows(
-    response: Response = None,  # type: ignore[assignment]
+    response: Response = cast(Response, None),
     query: WorkflowQueryService = Depends(get_workflow_query_service),
-    _: Any = Depends(get_current_active_manage_user_async),
+    _: Any = Depends(require_web_operation_async("workflow.list")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
@@ -73,12 +74,12 @@ async def list_workflows(
     openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True},
 )
 async def list_agent_workflows(
-    response: Response = None,  # type: ignore[assignment]
+    response: Response = cast(Response, None),
     state: Literal["W", "R", "P", "S", "F", "all"] = "all",
     name: Optional[str] = None,
     trigger_type: Literal["timer", "event", "manual", "all"] = "all",
     query: WorkflowQueryService = Depends(get_workflow_query_service),
-    _: Any = Depends(get_current_active_manage_user_async),
+    _: Any = Depends(require_web_operation_async("workflow.list")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> List[dict[str, Any]]:
@@ -128,12 +129,14 @@ async def list_agent_workflows(
 async def create_workflow(
     workflow: _SchemaWorkflow,
     command: WorkflowDefinitionCommand = Depends(get_workflow_definition_command),
-    _: Any = Depends(get_current_active_manage_user_async),
+    _: Any = Depends(require_web_operation_async("workflow.create")),
 ) -> Any:
     """
     创建工作流
     """
-    result = await command.create(workflow.model_dump(exclude={"id"}))
+    result = await command.create(
+        workflow.model_dump(exclude={"id", "definition_revision"}, exclude_unset=True)
+    )
     return _SchemaResponse(success=result.success, message=result.message)
 
 
@@ -143,7 +146,7 @@ async def create_workflow(
     response_model=List[_SchemaPluginWorkflowActionGroup],
 )
 def list_plugin_actions(
-    plugin_id: Optional[str] = None, _: Any = Depends(get_current_active_manage_user),
+    plugin_id: Optional[str] = None, _: Any = Depends(require_web_operation("workflow.plugin.actions")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
@@ -158,7 +161,11 @@ def list_plugin_actions(
     summary="所有动作",
     response_model=List[_SchemaWorkflowActionDefinition],
 )
-async def list_actions(_: Any = Depends(get_current_active_manage_user_async), page: CompatiblePageParam = None, count: CompatibleCountParam = None) -> Any:
+async def list_actions(
+    _: Any = Depends(require_web_operation_async("workflow.actions")),
+    page: CompatiblePageParam = None,
+    count: CompatibleCountParam = None,
+) -> Any:
     """
     获取所有动作
     """
@@ -170,7 +177,11 @@ async def list_actions(_: Any = Depends(get_current_active_manage_user_async), p
     summary="获取所有事件类型",
     response_model=List[_SchemaNameValueOption],
 )
-async def get_event_types(_: Any = Depends(get_current_active_manage_user_async), page: CompatiblePageParam = None, count: CompatibleCountParam = None) -> Any:
+async def get_event_types(
+    _: Any = Depends(require_web_operation_async("workflow.event_types")),
+    page: CompatiblePageParam = None,
+    count: CompatibleCountParam = None,
+) -> Any:
     """
     获取所有事件类型
     """
@@ -185,7 +196,7 @@ async def get_event_types(_: Any = Depends(get_current_active_manage_user_async)
 
 @router.post("/share", summary="分享工作流", response_model=_SchemaResponse[None])
 async def workflow_share(
-    workflow: _SchemaWorkflowShare, _: Any = Depends(get_current_active_manage_user_async)
+    workflow: _SchemaWorkflowShare, _: Any = Depends(require_web_operation_async("workflow.share"))
 ) -> Any:
     """
     分享工作流
@@ -206,7 +217,7 @@ async def workflow_share(
 
 @router.delete("/share/{share_id}", summary="删除分享", response_model=_SchemaResponse[None])
 async def workflow_share_delete(
-    share_id: int, _: Any = Depends(get_current_active_manage_user_async)
+    share_id: int, _: Any = Depends(require_web_operation_async("workflow.share.delete"))
 ) -> Any:
     """
     删除分享
@@ -219,7 +230,7 @@ async def workflow_share_delete(
 async def workflow_fork(
     workflow: _SchemaWorkflowShare,
     command: WorkflowDefinitionCommand = Depends(get_workflow_definition_command),
-    _: Any = Depends(get_current_active_manage_user_async),
+    _: Any = Depends(require_web_operation_async("workflow.fork")),
 ) -> Any:
     """
     复用工作流
@@ -235,7 +246,7 @@ async def workflow_shares(
     name: Optional[str] = None,
     page: Optional[int] = 1,
     count: Optional[int] = 30,
-    _: Any = Depends(get_current_active_manage_user_async),
+    _: Any = Depends(require_web_operation_async("workflow.shares")),
 ) -> Any:
     """
     查询分享的工作流
@@ -249,7 +260,7 @@ async def workflow_shares(
 def run_workflow(
     workflow_id: int,
     from_begin: Optional[bool] = True,
-    _: Any = Depends(get_current_active_manage_user),
+    _: Any = Depends(require_web_operation("workflow.run")),
 ) -> Any:
     """
     执行工作流
@@ -266,7 +277,7 @@ def run_workflow(
 def start_workflow(
     workflow_id: int,
     command: WorkflowMutationCommand = Depends(get_workflow_mutation_command),
-    _: Any = Depends(get_current_active_manage_user),
+    _: Any = Depends(require_web_operation("workflow.start")),
 ) -> Any:
     """
     启用工作流
@@ -281,7 +292,7 @@ def start_workflow(
 def pause_workflow(
     workflow_id: int,
     command: WorkflowMutationCommand = Depends(get_workflow_mutation_command),
-    _: Any = Depends(get_current_active_manage_user),
+    _: Any = Depends(require_web_operation("workflow.pause")),
 ) -> Any:
     """
     停用工作流
@@ -296,7 +307,7 @@ def pause_workflow(
 async def reset_workflow(
     workflow_id: int,
     command: WorkflowDefinitionCommand = Depends(get_workflow_definition_command),
-    _: Any = Depends(get_current_active_manage_user_async),
+    _: Any = Depends(require_web_operation_async("workflow.reset")),
 ) -> Any:
     """
     重置工作流
@@ -309,7 +320,7 @@ async def reset_workflow(
 async def get_workflow(
     workflow_id: int,
     query: WorkflowQueryService = Depends(get_workflow_query_service),
-    _: Any = Depends(get_current_active_manage_user_async),
+    _: Any = Depends(require_web_operation_async("workflow.get")),
 ) -> Any:
     """
     获取工作流详情
@@ -317,19 +328,43 @@ async def get_workflow(
     return await query.get(workflow_id)
 
 
-@router.put("/{workflow_id}", summary="更新工作流", response_model=_SchemaResponse[None])
+@router.put(
+    "/{workflow_id}",
+    summary="更新工作流",
+    response_model=_SchemaResponse[None],
+    responses={
+        428: {
+            "model": _SchemaResponse[None],
+            "description": "缺少 expected_definition_revision",
+        },
+    },
+)
 def update_workflow(
     workflow_id: int,
-    workflow: _SchemaWorkflow,
+    workflow: _SchemaWorkflowUpdate,
     command: WorkflowMutationCommand = Depends(get_workflow_mutation_command),
-    _: Any = Depends(get_current_active_manage_user),
+    _: Any = Depends(require_web_operation("workflow.update")),
 ) -> Any:
     """
     更新工作流，路径 ID 是本次更新的唯一目标。
     """
-    workflow_data = workflow.model_dump()
+    if "expected_definition_revision" not in workflow.model_fields_set:
+        raise HTTPException(
+            status_code=status.HTTP_428_PRECONDITION_REQUIRED,
+            detail="工作流更新必须携带 expected_definition_revision",
+        )
+    workflow_data = workflow.model_dump(
+        exclude={"expected_definition_revision", "definition_revision"},
+        exclude_unset=True,
+    )
+    workflow_data["expected_definition_revision"] = workflow.expected_definition_revision
     workflow_data["id"] = workflow_id
     result = command.update(workflow_data)
+    if result.conflict:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=result.message,
+        )
     return _SchemaResponse(success=result.success, message=result.message)
 
 
@@ -337,7 +372,7 @@ def update_workflow(
 def delete_workflow(
     workflow_id: int,
     command: WorkflowMutationCommand = Depends(get_workflow_mutation_command),
-    _: Any = Depends(get_current_active_manage_user),
+    _: Any = Depends(require_web_operation("workflow.delete")),
 ) -> Any:
     """
     删除工作流

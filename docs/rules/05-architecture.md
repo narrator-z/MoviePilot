@@ -146,6 +146,32 @@ not read it or infer persistent owners from it.
 - `app/modules/_base/` (`downloader.py`, `mediaserver.py`, `notification.py`)
   holds only shared connection, reconnect, auth and command-registration
   templates typed by `TService`, never per-provider business logic.
+- Notification content templates belong to `application/messaging/template/`:
+  field source selection, rendering, defaults and preview use cases share one
+  content path. `NotificationContextBuilder` in `context.py` derives scene variables
+  for delivery, preview and test sends before calling the general `TemplateContextBuilder`.
+  Preview and test sends populate `TorrentInfo` and `TransferInfo` from history and
+  use the models' defaults for missing data. Typed scene inputs stay
+  separate from plugin display variables. Projection limits apply independently to
+  each rendered field and the preview catalog, which omits whole over-budget roots.
+  Both reserve space for ordinary fields first and prune provider metadata by node.
+  `sandbox.py` owns the shared Jinja safety and execution
+  budgets, without starting threads or processes. `contract.py` owns
+  `TemplateChannelFormatPort`; the concrete
+  Telegram formatting and encoding implementation lives in
+  `adapters/external/telegram.py` and is injected by startup. Preview and delivery
+  share source and format selection. Delivery computes a plain fallback for
+  eligible plans or a confirmed rejection. Pure HTML rules and token budgets
+  belong to `domain/html.py`, while Telegram splitting of the validated tokens
+  belongs to `adapters/external/html.py`. Preview uses startup-injected media
+  recognition for the selected record and episode lookup for selected TV transfers,
+  with the original summary as fallback. Subscription and download usernames are
+  display values only. Preview never imports a module
+  client or sends a notification platform request. Default selection takes
+  the first record in the same stable order as the options query. Only the
+  paginated options group by media identity and count groups. Frozen `Message` content is reused on retries. Custom
+  template fields use HTML and retain a title or ordinary body source; inherited
+  business Markdown keeps its declared format.
 - Notification modules consume the same `Message` image/file intent through
   `_MessageBase.iter_message_configs`; `application/messaging/attachment.py`
   owns composition and unsupported-capability notices, while
@@ -203,6 +229,12 @@ not read it or infer persistent owners from it.
   `app/application/`. Mapper-level invariants (`app/db/models/_identity.py`
   normalizing `media_source` / `media_id` via `app/schemas/media.py`) ensure
   `app/db` has zero dependency on `app/domain`.
+- Download ownership lives in `app/db/models/downloadtask.py` and its mirrored
+  Oper, keyed by downloader instance and torrent Hash. The shared history
+  staging adapter binds new tasks in the history/Outbox transaction; reuse
+  preserves the binding and history cleanup only clears its optional history
+  reference. Downloader tags are neither an identity store nor an authorization
+  source.
 - **Durable post-commit Outbox** — `app/application/outbox.py` separates
   in-transaction `OutboxStager` from short-transaction `OutboxDispatchStore`
   (implemented in `app/db/adapters/outbox.py`, wired by

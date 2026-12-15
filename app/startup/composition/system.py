@@ -9,7 +9,7 @@ import os
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiofiles
 from anyio import Path as AsyncPath
@@ -47,6 +47,17 @@ from app.runtime.stop import runtime_stop_state
 from app.schemas.event import ConfigChangeEventData
 from app.schemas.system import SystemUpdateStatus, SystemUpdateTarget
 from app.schemas.types import EventType, SystemConfigKey
+
+if TYPE_CHECKING:
+    from app.application.history import HistoryQueryService
+    from app.application.messaging.template.preview import NotificationTemplatePreviewService
+    from app.application.subscription.query import SubscriptionQueryService
+    from app.domain.context import MediaInfo, MusicInfo
+    from app.domain.meta.metamusic import MetaMusic
+    from app.domain.meta.metavideo import MetaVideo
+    from app.schemas.message import Message
+    from app.schemas.tmdb import TmdbEpisode
+
 
 _LOG_DOWNLOAD_LIMIT = 10
 _LOG_DOWNLOAD_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -497,4 +508,62 @@ def compose_system_service(
         rule_group_mutation=rule_group_mutation,
         github_auth=github_auth,
         github_community=community,
+    )
+
+
+def compose_notification_template_preview_service(
+    *, subscriptions: SubscriptionQueryService, history: HistoryQueryService,
+) -> NotificationTemplatePreviewService:
+    """
+    为管理预览注入记录查询、按身份识别媒体和正式通知发送入口。
+
+    :param subscriptions: 请求级订阅公开查询服务
+    :param history: 请求级历史公开查询服务
+    :return: 只有显式测试操作才能调用发送的模板应用服务
+    """
+    from app.adapters.external.telegram import TelegramTemplateFormat
+    from app.application.messaging.template.preview import NotificationTemplatePreviewService
+    from app.chain.media import MediaChain
+    from app.chain.tmdb import TmdbChain
+
+    async def recognize(meta: MetaVideo | MetaMusic) -> MediaInfo | MusicInfo | None:
+        """
+        使用正式媒体识别缓存，媒体源或插件不可用时允许编辑器继续使用记录摘要。
+
+        :param meta: 当前选中记录的独立识别参数
+        :return: 已分类的媒体详情，查询失败时返回 None
+        """
+        try:
+            return await MediaChain().async_recognize_media(
+                meta=meta, mtype=meta.type, media_source=meta.media_source, media_id=meta.media_id,
+                episode_group=meta.episode_group, music_type=getattr(meta, "music_type", None), cache=True,
+            )
+        except (OSError, RuntimeError, ValueError):
+            return None
+
+    async def season_episodes(tmdb_id: int, season: int, episode_group: str | None) -> list[TmdbEpisode]:
+        """
+        按正式整理使用的季号及剧集组查询，来源不可用时保留历史季集信息。
+
+        :param tmdb_id: 电视剧的 TMDB 标识
+        :param season: 目标季，零表示特别篇
+        :param episode_group: 自定义剧集组
+        :return: 当季剧集详情，查询失败时为空列表
+        """
+        try:
+            return await TmdbChain().async_tmdb_episodes(tmdbid=tmdb_id, season=season, episode_group=episode_group)
+        except (OSError, RuntimeError, ValueError):
+            return []
+
+    async def send(message: Message) -> None:
+        """
+        通过既有异步正式入口，沿用通知开关、接收范围和结果记录。
+
+        :param message: 已完整渲染的当前草稿，不传入预览记录身份或业务覆盖参数
+        """
+        await MediaChain().async_post_message(message)
+
+    return NotificationTemplatePreviewService(
+        subscriptions=subscriptions, history=history, recognize=recognize, season_episodes=season_episodes,
+        send=send, formatter=TelegramTemplateFormat(),
     )

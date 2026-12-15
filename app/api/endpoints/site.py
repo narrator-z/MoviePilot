@@ -2,18 +2,17 @@
 提供站点配置、认证、数据查询和状态管理接口。
 """
 
-from typing import Annotated, Any, List, Literal, Optional
+from typing import Annotated, Any, List, Literal, Optional, cast
 
 from fastapi import Depends, HTTPException, Query, Response
 
-from app.adapters.web.security.access import verify_token
 from app.api.context import get_background_task_registry, resolve_background_task_registry
 from app.api.dependencies.auth import (
-    get_current_active_manage_user,
-    get_current_active_manage_user_async,
     get_current_active_superuser,
     get_current_active_superuser_async,
-    get_current_active_user_async,
+    is_web_operation_allowed,
+    require_web_operation,
+    require_web_operation_async,
 )
 from app.api.dependencies.site import (
     get_site_mutation_command,
@@ -43,6 +42,7 @@ from app.application.site.query import SiteQueryService
 from app.application.site.sites import SitesHelper  # pylint: disable=import-error,no-name-in-module
 from app.chain.site import SiteChain
 from app.chain.torrents import TorrentsChain
+from app.domain.site import indexer_supports_media_type, music_subscription_sites
 from app.runtime.log import logger
 from app.runtime.tasks import TaskRegistry
 from app.schemas.common import JsonData
@@ -56,10 +56,10 @@ from app.schemas.site import SiteCookieSet as _SchemaSiteCookieSet
 from app.schemas.site import SiteCookieUpdate as _SchemaSiteCookieUpdate
 from app.schemas.site import SiteIconData as _SchemaSiteIconData
 from app.schemas.site import SiteMappingData as _SchemaSiteMappingData
+from app.schemas.site import SiteOption as _SchemaSiteOption
 from app.schemas.site import SitePriorityUpdate as _SchemaSitePriorityUpdate
 from app.schemas.site import SiteStatistic as _SchemaSiteStatistic
 from app.schemas.site import SiteUserData as _SchemaSiteUserData
-from app.schemas.token import TokenPayload as _SchemaTokenPayload
 from app.schemas.types import MediaType, SystemConfigKey
 
 router = ResponseAPIRouter()
@@ -101,51 +101,32 @@ def _project_agent_site(site: Any, *, include_secrets: bool) -> dict[str, JsonDa
 
 
 def _project_readable_site(
-    site: _SchemaSite, token_payload: _SchemaTokenPayload
+    site: _SchemaSite, current_user: ApiPrincipal
 ) -> _SchemaSite | dict[str, JsonData]:
     """
     普通登录用户可读的站点信息不返回认证凭据，超级管理员保持完整字段。
     """
-    if token_payload.super_user:
+    if current_user.is_superuser:
         return site
     return _project_agent_site(site, include_secrets=False)
 
 
-def _indexer_supports_media_type(indexer: dict[str, Any], media_type: MediaType) -> bool:
+def _site_option(site: _SchemaSite) -> dict[str, JsonData]:
     """
-    判断站点索引器是否支持指定媒体类型。
-
-    :param indexer: 站点索引器配置
-    :param media_type: 待搜索的媒体类型
-    :return: 是否应在该媒体类型的站点选择列表中显示
+    仅提供客户端选站所需的标识、名称和启用状态，避免传输站点配置。
     """
-    declared_media_type = indexer.get("media_type")
-    site_media_type: Optional[MediaType]
-    if isinstance(declared_media_type, MediaType):
-        site_media_type = declared_media_type
-    elif isinstance(declared_media_type, str):
-        site_media_type = MediaType.from_agent(declared_media_type)
-    else:
-        site_media_type = None
-    if site_media_type:
-        return site_media_type == media_type
+    return {"id": site.id, "name": site.name, "is_active": site.is_active}
 
-    categories = indexer.get("category") or {}
-    if not isinstance(categories, dict):
-        return media_type != MediaType.MUSIC
 
-    category_key = media_type.to_agent()
-    if media_type == MediaType.MUSIC:
-        return bool(categories.get(category_key))
-
-    declared_category_keys = {
-        item.to_agent()
-        for item in (MediaType.MOVIE, MediaType.TV, MediaType.MUSIC)
-        if categories.get(item.to_agent())
-    }
-    if declared_category_keys:
-        return category_key in declared_category_keys
-    return True
+def _project_site_list(
+    sites: list[_SchemaSite], current_user: ApiPrincipal,
+) -> list[_SchemaSite | dict[str, JsonData]]:
+    """
+    区分受托管理与选择站点，整页只判断一次配置读取权限。
+    """
+    if is_web_operation_allowed(current_user, "site.get"):
+        return [_project_readable_site(site, current_user) for site in sites]
+    return [_site_option(site) for site in sites]
 
 
 def _normalize_site_ids(values: Any) -> list[int]:
@@ -164,25 +145,26 @@ def _normalize_site_ids(values: Any) -> list[int]:
 @router.get(
     "/",
     summary="所有站点",
-    response_model=List[_SchemaSite],
+    response_model=List[_SchemaSiteOption | _SchemaSite],
+    response_model_exclude_none=True,
     openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True},
 )
 async def read_sites(
-    response: Response = None,  # type: ignore[assignment]
+    response: Response = cast(Response, None),
     query: SiteQueryService = Depends(get_site_query_service),
-    _: ApiPrincipal = Depends(get_current_active_manage_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("site.list")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
-) -> List[_SchemaSite]:
+) -> List[_SchemaSite | dict[str, JsonData]]:
     """
-    获取站点列表
+    站点管理员读取配置列表，搜索和订阅用户仅获取启用站点选项。
     """
     page, count = resolve_compatible_pagination(page, count)
+    active = None if is_web_operation_allowed(current_user, "site.get") else True
     if response is not None:
-        response.headers[COLLECTION_TOTAL_HEADER] = str(
-            await query.count_ordered()
-        )
-    return await query.list_ordered(page=page, count=count)
+        response.headers[COLLECTION_TOTAL_HEADER] = str(await query.count_ordered(is_active=active))
+    sites = await query.list_ordered(is_active=active, page=page, count=count)
+    return _project_site_list(sites, current_user)
 
 
 @router.get(
@@ -192,11 +174,11 @@ async def read_sites(
     openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True},
 )
 async def read_agent_sites(
-    response: Response = None,  # type: ignore[assignment]
+    response: Response = cast(Response, None),
     status: Literal["active", "inactive", "all"] = "all",
     name: Optional[str] = None,
     query: SiteQueryService = Depends(get_site_query_service),
-    current_user: Any = Depends(get_current_active_user_async),
+    current_user: Any = Depends(require_web_operation_async("site.list")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> List[dict[str, JsonData]]:
@@ -219,36 +201,35 @@ async def read_agent_sites(
         page=page,
         count=count,
     )
-    results = []
-    for site in sites:
-        results.append(
-            _project_agent_site(
-                site,
-                include_secrets=bool(current_user.is_superuser),
-            )
-        )
-    return results
+    if not is_web_operation_allowed(current_user, "site.get"):
+        return [_site_option(site) for site in sites]
+    return [_project_agent_site(site, include_secrets=current_user.is_superuser) for site in sites]
 
 
 @router.get(
     "/media/{media_type}",
     summary="按媒体类型获取可搜索站点",
-    response_model=List[_SchemaSite],
+    response_model=List[_SchemaSiteOption | _SchemaSite],
+    response_model_exclude_none=True,
     openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True},
 )
 async def read_sites_by_media_type(
     media_type: str,
-    response: Response = None,  # type: ignore[assignment]
+    response: Response = cast(Response, None),
     query: SiteQueryService = Depends(get_site_query_service),
-    _: ApiPrincipal = Depends(get_current_active_manage_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("site.searchable")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
-) -> List[_SchemaSite]:
+) -> List[_SchemaSite | dict[str, JsonData]]:
     """
     获取支持指定媒体类型的已配置启用站点。
 
     :param media_type: Agent 媒体类型名称或中文媒体类型
+    :param response: 用于写入分页总数的响应
     :param query: 站点查询服务
+    :param current_user: 决定认证字段可见性的当前用户
+    :param page: 查询页码
+    :param count: 每页最多返回的记录数
     :return: 按优先级排序的可搜索站点
     """
     target_media_type = MediaType.from_agent(media_type)
@@ -263,7 +244,7 @@ async def read_sites_by_media_type(
     supported_ids: set[int] = set()
     supported_domains: set[str] = set()
     for indexer in await SitesHelper().async_get_indexers() or []:
-        if not _indexer_supports_media_type(indexer, target_media_type):
+        if not indexer_supports_media_type(indexer, target_media_type):
             continue
         if indexer.get("id") is not None:
             supported_ids.update(_normalize_site_ids([indexer.get("id")]))
@@ -282,13 +263,14 @@ async def read_sites_by_media_type(
                 domains=domains,
             )
         )
-    return await query.list_ordered(
+    sites = await query.list_ordered(
         is_active=True,
         site_ids=site_ids,
         domains=domains,
         page=page,
         count=count,
     )
+    return _project_site_list(sites, current_user)
 
 
 @router.post("/", summary="新增站点", response_model=_SchemaResponse[None])
@@ -296,7 +278,7 @@ async def add_site(
     *,
     site_in: _SchemaSite,
     command: SiteMutationCommand = Depends(get_site_mutation_command),
-    _: ApiPrincipal = Depends(get_current_active_manage_user_async),
+    _: ApiPrincipal = Depends(require_web_operation_async("site.add")),
 ) -> Any:
     """
     新增站点
@@ -310,12 +292,17 @@ async def update_site(
     *,
     site_in: _SchemaSite,
     command: SiteMutationCommand = Depends(get_site_mutation_command),
-    _: ApiPrincipal = Depends(get_current_active_manage_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("site.update")),
 ) -> Any:
     """
-    更新站点信息
+    更新站点信息，受托管理员回传脱敏表单时保留未填写的认证字段。
     """
-    result = await command.update(site_in.model_dump())
+    payload = site_in.model_dump(exclude_unset=not current_user.is_superuser)
+    if not current_user.is_superuser:
+        for field in ("cookie", "apikey", "token", "rss"):
+            if not (payload.get(field) or "").strip():
+                payload.pop(field, None)
+    result = await command.update(payload, allow_origin_change=current_user.is_superuser)
     return _SchemaResponse(success=result.success, message=result.message)
 
 
@@ -366,7 +353,9 @@ async def reset(
     """
     result = await command.reset()
     await get_configured_system_config().async_set(SystemConfigKey.IndexerSites, [])
+    await get_configured_system_config().async_set(SystemConfigKey.MusicIndexerSites, [])
     await get_configured_system_config().async_set(SystemConfigKey.RssSites, [])
+    await get_configured_system_config().async_set(SystemConfigKey.MusicRssSites, [])
     resolve_background_task_registry(task_registry).create_sync(
         get_scheduler().start,
         job_id="cookiecloud",
@@ -382,7 +371,7 @@ async def reset(
 async def update_sites_priority(
     priorities: List[_SchemaSitePriorityUpdate],
     command: SiteMutationCommand = Depends(get_site_mutation_command),
-    _: ApiPrincipal = Depends(get_current_active_manage_user_async),
+    _: ApiPrincipal = Depends(require_web_operation_async("site.priorities.update")),
 ) -> Any:
     """
     批量更新站点优先级
@@ -432,7 +421,7 @@ def update_cookie_by_body(
     site_id: int,
     site_cookie_update: _SchemaSiteCookieUpdate,
     query: SiteQueryService = Depends(get_site_sync_query_service),
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("site.cookie.update")),
 ) -> Any:
     """
     使用请求体中的用户密码更新站点Cookie
@@ -455,7 +444,7 @@ async def set_cookie_by_body(
     site_id: int,
     site_cookie_set: _SchemaSiteCookieSet,
     command: SiteMutationCommand = Depends(get_site_mutation_command),
-    _: ApiPrincipal = Depends(get_current_active_manage_user_async),
+    _: ApiPrincipal = Depends(require_web_operation_async("site.cookie.set")),
 ) -> Any:
     """
     保存受信任浏览器会话取得的 Cookie，不改写站点其他配置。
@@ -477,7 +466,7 @@ def update_cookie(
     password: str,
     code: Optional[str] = None,
     query: SiteQueryService = Depends(get_site_sync_query_service),
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("site.cookie.update")),
 ) -> Any:
     """
     使用用户密码更新站点Cookie
@@ -499,7 +488,7 @@ def update_cookie(
 def refresh_userdata(
     site_id: int,
     query: SiteQueryService = Depends(get_site_sync_query_service),
-    _: ApiPrincipal = Depends(get_current_active_manage_user),
+    _: ApiPrincipal = Depends(require_web_operation("site.userdata.refresh")),
 ) -> Any:
     """
     刷新站点用户数据
@@ -535,9 +524,9 @@ def refresh_userdata(
     openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True},
 )
 async def read_userdata_latest(
-    response: Response = None,  # type: ignore[assignment]
+    response: Response = cast(Response, None),
     query: SiteQueryService = Depends(get_site_query_service),
-    _: ApiPrincipal = Depends(get_current_active_manage_user_async),
+    _: ApiPrincipal = Depends(require_web_operation_async("site.userdata.latest")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
@@ -563,7 +552,7 @@ async def read_userdata(
     response: Response,
     workdate: Optional[str] = None,
     query: SiteQueryService = Depends(get_site_query_service),
-    _: ApiPrincipal = Depends(get_current_active_manage_user_async),
+    _: ApiPrincipal = Depends(require_web_operation_async("site.userdata")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
     latest_seeding_only: Annotated[bool, Query(description="仅窗口内最新记录返回做种明细，历史统计不变")] = False,
@@ -617,7 +606,7 @@ async def read_userdata(
 def test_site(
     site_id: int,
     query: SiteQueryService = Depends(get_site_sync_query_service),
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: ApiPrincipal = Depends(require_web_operation("site.test")),
 ) -> Any:
     """
     检查站点连通性及适配器支持的登录状态。
@@ -644,7 +633,7 @@ def test_site(
 async def site_icon(
     site_id: int,
     query: SiteQueryService = Depends(get_site_query_service),
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: ApiPrincipal = Depends(require_web_operation_async("site.list")),
 ) -> Any:
     """
     获取站点图标：base64或者url
@@ -669,7 +658,7 @@ async def site_icon(
 async def site_category(
     site_id: int,
     query: SiteQueryService = Depends(get_site_query_service),
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: ApiPrincipal = Depends(require_web_operation_async("site.category")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
@@ -717,7 +706,7 @@ async def site_resource(
     cat: Optional[str] = None,
     page: Optional[int] = 0,
     query: SiteQueryService = Depends(get_site_query_service),
-    _: ApiPrincipal = Depends(get_current_active_manage_user_async),
+    _: ApiPrincipal = Depends(require_web_operation_async("site.resource")),
 ) -> Any:
     """
     浏览站点资源，沿用前端和索引模块从 0 开始的分页约定。
@@ -742,14 +731,18 @@ async def site_resource(
     )
     if not torrents:
         return []
-    return [torrent.to_dict() for torrent in torrents]
+    results = [torrent.to_dict() for torrent in torrents]
+    if not _.is_superuser:
+        for item in results:
+            item.pop("site_cookie", None)
+    return results
 
 
-@router.get("/domain/{site_url}", summary="站点详情", response_model=_SchemaSite)
+@router.get("/domain/{site_url}", summary="站点详情", response_model=_SchemaSite, response_model_exclude_none=True)
 async def read_site_by_domain(
     site_url: str,
     query: SiteQueryService = Depends(get_site_query_service),
-    token_payload: _SchemaTokenPayload = Depends(verify_token),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("site.get")),
 ) -> Any:
     """
     通过域名获取站点信息
@@ -761,7 +754,7 @@ async def read_site_by_domain(
             status_code=404,
             detail=f"站点 {domain} 不存在",
         )
-    return _project_readable_site(site, token_payload)
+    return _project_readable_site(site, current_user)
 
 
 @router.get(
@@ -772,7 +765,7 @@ async def read_site_by_domain(
 async def read_statistic_by_domain(
     site_url: str,
     query: SiteQueryService = Depends(get_site_query_service),
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: ApiPrincipal = Depends(require_web_operation_async("site.statistic")),
 ) -> Any:
     """
     通过域名获取站点统计信息
@@ -788,9 +781,9 @@ async def read_statistic_by_domain(
     openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True},
 )
 async def read_statistics(
-    response: Response = None,  # type: ignore[assignment]
+    response: Response = cast(Response, None),
     query: SiteQueryService = Depends(get_site_query_service),
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: ApiPrincipal = Depends(require_web_operation_async("site.statistics")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
@@ -808,39 +801,41 @@ async def read_statistics(
 @router.get(
     "/rss",
     summary="所有订阅站点",
-    response_model=List[_SchemaSite],
+    response_model=List[_SchemaSiteOption | _SchemaSite],
+    response_model_exclude_none=True,
     openapi_extra={COLLECTION_TOTAL_OPENAPI_KEY: True},
 )
 async def read_rss_sites(
-    response: Response = None,  # type: ignore[assignment]
+    response: Response,
     query: SiteQueryService = Depends(get_site_query_service),
-    token_payload: _SchemaTokenPayload = Depends(verify_token),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("site.rss")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
+    media_type: Annotated[Optional[Literal["music", "音乐"]], Query(description="音乐订阅传 music，省略时沿用常规订阅范围")] = None,
 ) -> List[_SchemaSite | dict[str, JsonData]]:
     """
-    获取站点列表
+    按订阅类型返回可选站点，普通用户继续只接收可读字段。
     """
-    # 选中的rss站点
-    selected_sites = get_configured_system_config().get(SystemConfigKey.RssSites) or []
-
-    site_ids = _normalize_site_ids(selected_sites) if selected_sites else None
+    config = get_configured_system_config()
+    site_ids: Optional[list[int]]
+    if media_type:
+        selected = _normalize_site_ids(config.get(SystemConfigKey.MusicRssSites))
+        site_ids = music_subscription_sites(await SitesHelper().async_get_indexers(), selected)
+    else:
+        selected = config.get(SystemConfigKey.RssSites)
+        site_ids = _normalize_site_ids(selected) if selected else None
     page, count = resolve_compatible_pagination(page, count)
-    if response is not None:
-        response.headers[COLLECTION_TOTAL_HEADER] = str(
-            await query.count_ordered(site_ids=site_ids)
-        )
-    sites = await query.list_ordered(
-        site_ids=site_ids,
-        page=page,
-        count=count,
+    active = True if media_type else None
+    response.headers[COLLECTION_TOTAL_HEADER] = str(
+        await query.count_ordered(site_ids=site_ids, is_active=active)
     )
-    return [_project_readable_site(site, token_payload) for site in sites]
+    sites = await query.list_ordered(site_ids=site_ids, is_active=active, page=page, count=count)
+    return _project_site_list(sites, current_user)
 
 
 @router.get("/auth", summary="查询认证站点", response_model=_SchemaJsonObject)
 async def read_auth_sites(
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: ApiPrincipal = Depends(get_current_active_superuser_async),
 ) -> dict[str, Any]:
     """
     获取可认证站点列表
@@ -916,11 +911,11 @@ async def support_sites(
     return SitesHelper().get_indexsites()
 
 
-@router.get("/{site_id}", summary="站点详情", response_model=_SchemaSite)
+@router.get("/{site_id}", summary="站点详情", response_model=_SchemaSite, response_model_exclude_none=True)
 async def read_site(
     site_id: int,
     query: SiteQueryService = Depends(get_site_query_service),
-    _: ApiPrincipal = Depends(get_current_active_manage_user_async),
+    current_user: ApiPrincipal = Depends(require_web_operation_async("site.get")),
 ) -> Any:
     """
     通过ID获取站点信息
@@ -931,14 +926,14 @@ async def read_site(
             status_code=404,
             detail=f"站点 {site_id} 不存在",
         )
-    return site
+    return _project_readable_site(site, current_user)
 
 
 @router.delete("/{site_id}", summary="删除站点", response_model=_SchemaResponse[None])
 async def delete_site(
     site_id: int,
     command: SiteMutationCommand = Depends(get_site_mutation_command),
-    _: ApiPrincipal = Depends(get_current_active_manage_user_async),
+    _: ApiPrincipal = Depends(require_web_operation_async("site.delete")),
 ) -> Any:
     """
     删除站点

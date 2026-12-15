@@ -12,13 +12,14 @@ from datetime import datetime
 from typing import Any, Callable, ClassVar, Dict, List, Optional, Union, cast
 
 from app.application.messaging.delivery import (
-    claim_legacy_notification_dispatch,
     collect_notification_preflight,
     managed_notification_dispatch,
     notification_preflight_required,
+    prepare_notification_messages,
     publish_notification_progress,
 )
 from app.application.messaging.message import MessageTemplateHelper, apply_message_reply
+from app.application.messaging.template.context import NotificationFacts, format_notification_time
 from app.application.notification import get_notification_missing_user_policy, get_notification_switch
 from app.application.security.user import ChainUserRepository
 from app.chain._contracts import ChainRuntimeMixinHost
@@ -253,11 +254,14 @@ def _render_notification_message(
     """
     使用同步和异步入口共用的上下文规范化并渲染通知。
     """
-    kwargs.setdefault("current_time", datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     if message is None:
         return None
+    if "current_time" not in kwargs:
+        kwargs["current_time"] = format_notification_time(datetime.now())
+    # 只有宿主的类型化参数离开投递字典，插件同名展示变量仍原样传递。
+    facts = kwargs.pop("_notification_facts") if isinstance(kwargs.get("_notification_facts"), NotificationFacts) else None
     return MessageTemplateHelper.render(
-        message=message,
+        message, facts,
         meta=meta,
         mediainfo=mediainfo,
         torrentinfo=torrentinfo,
@@ -536,20 +540,43 @@ class NotificationMixin:
                 break
         if planned_steps is None:
             return
+        planned_steps = self._prepare_notification_steps(message, planned_steps)
         if notification_preflight_required():
             host = cast(ChainRuntimeMixinHost, self)
             with collect_notification_preflight():
                 for delivery in planned_steps:
                     host.prepare_notification_parts(delivery.message.model_copy(deep=True))
         failure = None
-        legacy_handlers = claim_legacy_notification_dispatch() if planned_steps else True
         for delivery in planned_steps:
             try:
-                self._deliver_notification_step(delivery, strict_delivery=True, kwargs=kwargs, legacy_handlers=legacy_handlers)
+                self._deliver_notification_step(delivery, strict_delivery=True, kwargs=kwargs, legacy_handlers=False)
             except _IncompleteNotificationDelivery as error:
                 failure = error
         if failure is not None:
             raise failure
+
+    def _prepare_notification_steps(
+        self, original: Message, steps: list[_NotificationRouteDelivery],
+    ) -> list[_NotificationRouteDelivery]:
+        """
+        在冻结宿主清单前执行一次通知事件及插件，重试恢复已保存的消息。
+        """
+        host = cast(ChainRuntimeMixinHost, self)
+
+        def prepare(message: Message) -> bool:
+            """
+            沿用通知事件先于插件的顺序，并判断插件是否接管当前路由。
+            """
+            self.eventmanager.send_event(etype=EventType.NoticeMessage, data=self._build_notice_message_data(message))
+            deliveries = message.collect_delivery_results()
+            continue_host = host.prepare_notification_plugins(message)
+            if not continue_host and any(item.status not in {"confirmed", "skipped"} for item in deliveries):
+                publish_notification_progress(deliveries)
+                raise _IncompleteNotificationDelivery("部分通知投递尚未确认")
+            return continue_host
+
+        messages = prepare_notification_messages(original, tuple(step.message for step in steps), prepare)
+        return [_NotificationRouteDelivery(message=message, immediately=True) for message in messages]
 
     def _deliver_notification_step(
         self, step: _NotificationRouteDelivery, *, strict_delivery: bool, kwargs: dict[str, object],

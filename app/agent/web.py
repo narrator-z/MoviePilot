@@ -227,9 +227,12 @@ class _WebAgentStreamingHandlerMixin:
         original_message_id: Optional[str] = None,
         original_chat_id: Optional[str] = None,
         title: str = "",
+        thread_id: Optional[str] = None,
     ) -> None:
         """
         Web SSE 自身负责外发，不启动消息模块编辑循环。
+
+        :param thread_id: 原会话内的回复话题；未传入时清除上一轮话题
         """
         self._channel = channel
         self._source = source
@@ -237,6 +240,7 @@ class _WebAgentStreamingHandlerMixin:
         self._username = username
         self._original_message_id = original_message_id
         self._original_chat_id = original_chat_id
+        self._thread_id = thread_id
         self._title = title
         self._streaming_enabled = True
         self._sent_text = ""
@@ -333,6 +337,25 @@ class _WebAgentMoviePilotAgentMixin:
         if self.is_background:
             return False
         return True
+
+    def _get_user_image_resolver(self) -> Callable[[list[str]], Awaitable[dict[str, str]]]:
+        """
+        为 WebAgent 出站图片绑定当前运行的认证主体，复用图时仍读取本轮账号。
+        """
+        from app.application.messaging.agent import resolve_web_agent_uploaded_images
+
+        async def resolve(refs: list[str]) -> dict[str, str]:
+            """
+            使用调用时的 WebAgent 登录账号解析私有上传文件。
+
+            :param refs: 本次出站请求里的内部图片引用
+            :return: 当前账号拥有且仍可读取的图片数据 URL
+            """
+            if self.channel != NotificationChannel.WebAgent.value or self.source != "web-agent":
+                return {}
+            return await resolve_web_agent_uploaded_images(refs, owner_id=str(self.user_id or ""))
+
+        return resolve
 
     def set_message_callback(
         self,

@@ -40,6 +40,7 @@ from app.chain.transfer.records import apply_download_history_classification
 from app.domain.context import MediaInfo, MusicInfo
 from app.domain.media import is_music_media_source
 from app.domain.meta.metamusic import MetaMusic
+from app.runtime.features import media_enabled
 from app.runtime.log import logger
 from app.schemas.exception import StorageOperationUncertainError
 from app.schemas.transfer import TransferInfo
@@ -56,6 +57,21 @@ class _TransferManualReviewRequired(RuntimeError):
     """
     表示外部结果无法严格判定，任务已隔离等待人工复核。
     """
+
+
+def _restore_download_username(task: TransferTask) -> Any:
+    """
+    在识别前优先从下载历史补齐发起下载的用户名，并返回下载历史对象。
+
+    用户归属独立于识别路径：下载器轮询可能已预载媒体信息，入库通知仍需回到发起下载的用户。
+
+    :param task: 待执行的整理任务
+    :return: 任务携带的下载历史；未携带时返回 None
+    """
+    download_history = task.download_history
+    if download_history and not task.username:
+        task.username = download_history.username
+    return download_history
 
 
 class _TransferRetryExhausted(RuntimeError):
@@ -494,6 +510,8 @@ class TransferExecutionOwner(_TransferOwnerBase):
         """
         恢复准入时的 CUE 策略并执行，统一记录 checkpoint 前的失败或异常。
         """
+        if not media_enabled(getattr(task.mediainfo, "type", None)) or not media_enabled(task.mtype):
+            return False, "音乐功能已关闭"
         try:
             cue_enabled = cast(Optional[bool], task.planning_input.options.get("music_cue_enable")) if task.planning_input else None
             with use_music_cue(cue_enabled):
@@ -611,6 +629,7 @@ class TransferExecutionOwner(_TransferOwnerBase):
         未规划任务缺少文件名元数据时走可结算的规划拒绝，不猜测季集或执行文件操作。
         """
         try:
+            download_history = _restore_download_username(task)
             if task.plan_checkpoint is not None:
                 return cast(
                     Optional[Tuple[bool, str]],
@@ -632,9 +651,7 @@ class TransferExecutionOwner(_TransferOwnerBase):
             mediainfo_changed = False
             need_obtain_images = False
             if not mediainfo:
-                download_history = task.download_history
                 if download_history:
-                    task.username = download_history.username
                     history_year_conflict = self._is_movie_year_conflict(
                         task.meta, download_history
                     )

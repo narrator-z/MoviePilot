@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1106,6 +1107,19 @@ class TransferAdmissionRepository(Protocol):
         """
         ...
 
+    def has_torrent_tasks(self, *, download_hash: str, downloader: Optional[str]) -> bool:
+        """
+        查询种子是否仍有未成功注销的持久任务，不受内存回放进度或租约状态限制。
+
+        失败及人工复核仍表示文件未确认整理成功，必须阻止写入已整理标签。
+        未指定下载器的旧记录保守匹配同 Hash；明确属于其他下载器的记录不阻断本实例。
+
+        :param download_hash: 下载任务的 Hash
+        :param downloader: 下载器实例名称；None 表示检查所有下载器
+        :return: 存在待处理、重试、复核或失败记录时为 True
+        """
+        ...
+
     def defer_planning(self, *, task_id: str, lease_token: str, error: str,
                        retry_after: int, max_retries: int) -> bool:
         """
@@ -1229,6 +1243,23 @@ class TransferAdmissionRepository(Protocol):
         :param lease_token: 当前认领获得的有效租约令牌，用于拒绝过期执行者
         :param lease_seconds: 认领或续租后有效的租约时长，单位为秒
         :return: 延长租约后的任务；令牌失效或任务不存在时为 None
+        """
+        ...
+
+    def heartbeat_batch(
+            self,
+            *,
+            owner_id: str,
+            leases: Mapping[str, str],
+            lease_seconds: int,
+    ) -> set[str]:
+        """
+        在单次或分批短事务中为同一拥有者的多个未过期令牌批量续租。
+
+        :param owner_id: 当前整理进程或执行者标识
+        :param leases: 任务标识到当前租约令牌的映射
+        :param lease_seconds: 认领或续租后有效的租约时长，单位为秒
+        :return: 本次成功续租的任务标识集合
         """
         ...
 

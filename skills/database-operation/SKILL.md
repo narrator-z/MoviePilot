@@ -1,6 +1,6 @@
 ---
 name: database-operation
-version: 22
+version: 24
 description: >-
   Use this skill when you need to inspect, query, maintain, or carefully modify
   the MoviePilot database. This skill uses the bundled scripts/mp-db.py helper,
@@ -166,7 +166,7 @@ and pass the flag only for an explicitly authorized repair.
 - Purpose: Stores Web Agent and messaging-channel session indexes, titles, previews, and message snapshots.
 - Useful queries: Tracing Agent history or context restoration by user, session, or update time.
 - Write boundary: Owned by the Agent conversation service; do not rewrite message JSON, counters, or ownership.
-- Columns: `id`, `session_id`, `client_session_id`, `user_id`, `username`, `channel`, `source`, `original_chat_id`, `title`, `preview`, `agent_messages`, `display_messages`, `message_count`, `created_at`, `updated_at`
+- Columns: `id`, `session_id`, `client_session_id`, `user_id`, `username`, `channel`, `source`, `original_chat_id`, `title`, `preview`, `agent_messages`, `display_messages`, `display_epoch`, `display_revision`, `history_key`, `history_protected`, `history_turns`, `history_pending_count`, `message_count`, `created_at`, `updated_at`
 
 ### `agentinvocation`
 - Purpose: Durable Agent write invocation identity and last observed outcome, including confirmed asynchronous submission.
@@ -239,6 +239,12 @@ and pass the flag only for an explicitly authorized repair.
 - Useful queries: Inspecting pending infohashes, target scopes, subscription links, expiry timestamps, and duplicate-submission locks.
 - Write boundary: Recovery state owned by download reconciliation; never delete or alter rows manually to bypass duplicate protection, and ordinary history retention does not purge it.
 - Columns: `id`, `pending_key`, `target_key`, `type`, `title`, `year`, `media_source`, `media_id`, `season`, `episodes`, `downloader`, `hashes`, `torrent_name`, `source`, `subscription_id`, `payload`, `submitted_at`, `last_checked_at`, `expires_at`
+
+### `downloadtask`
+- Purpose: Stores internal account bindings keyed by downloader instance and torrent hash, without downloader labels.
+- Useful queries: Inspecting a task's immutable account owner and optional creation-history reference.
+- Write boundary: Written atomically with new downloads; reuse preserves the owner and history cleanup keeps the binding. Never forge owners or use direct writes to claim another account's tasks.
+- Columns: `id`, `downloader`, `download_hash`, `owner_identity`, `history_id`
 
 ### `mcpapikey`
 - Purpose: Stores per-user personal MCP API key metadata, expiry, last-used timestamp, and SHA-256 digests; raw secrets are never stored and credentials are restricted to MCP endpoints.
@@ -425,7 +431,7 @@ and pass the flag only for an explicitly authorized repair.
 - Purpose: Stores workflow definitions, triggers, action graphs, execution context, and runtime state.
 - Useful queries: Inspecting scheduled/event workflows, pause state, current action, run count, and failures.
 - Write boundary: Create, modify, run, pause, or reset through the workflow API.
-- Columns: `id`, `name`, `description`, `timer`, `trigger_type`, `event_type`, `event_conditions`, `state`, `current_action`, `result`, `run_count`, `actions`, `flows`, `context`, `execution_config`, `execution_state`, `add_time`, `last_time`
+- Columns: `id`, `name`, `description`, `timer`, `trigger_type`, `event_type`, `event_conditions`, `state`, `definition_revision`, `current_action`, `result`, `run_count`, `actions`, `flows`, `context`, `execution_config`, `execution_state`, `add_time`, `last_time`
 
 ## Database Action Contract
 

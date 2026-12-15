@@ -476,7 +476,7 @@ def test_channel_member_text_cannot_reenter_legacy_admin_sessions(channel_author
         assert "管理员" in post.call_args.args[0].title
 
 
-@pytest.mark.parametrize("text", ["#123456", "?930441", "？930441", "🔥123456", " \n＃123456"])
+@pytest.mark.parametrize("text", ["#123456", "?930441", "+930441", "$930441", " \n#930441"])
 @pytest.mark.parametrize(("ai_enabled", "ai_global"), [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("member_status", ["missing", "pending", "member", "admin", "unmanaged"])
 @pytest.mark.parametrize(("channel", "source"), [
@@ -486,7 +486,8 @@ def test_special_prefix_text_is_routed_to_plugins_without_agent_or_history(
         channel_authorization, monkeypatch, text, ai_enabled, ai_global, member_status, channel, source,
 ):
     """
-    企微和 Telegram 插件验证码在不同 Agent 模式和成员身份下均交给插件且不保存普通历史。
+    ASCII 标点或符号前缀的企微和 Telegram 插件验证码在不同 Agent 模式和成员身份下均交给插件
+    且不保存普通历史。
     """
     from dataclasses import replace
 
@@ -680,6 +681,60 @@ def test_special_plugin_route_preserves_web_commands_and_attachments(
     chain.handle_message(channel, "机器人A", "42", "成员", text, **attachments)
     dispatch.assert_not_called()
     core.assert_called_once()
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("#123456", True),
+    ("+1", True),
+    ("!ping", True),
+    ("$command", True),
+    ("/help", False),
+    ("《流浪地球》有资源吗", False),
+    ("，帮我搜索奥德赛", False),
+    ("“有什么好看的电影推荐”", False),
+    ("……这个怎么弄", False),
+    ("！查询", False),
+    ("🎬 推荐电影", False),
+    ("", False),
+])
+def test_special_plugin_text_is_limited_to_ascii_punctuation(text, expected):
+    """
+    ASCII 标点或符号才是插件输入前缀；中文标点、全角符号和 emoji 属于自然语言起句。
+    """
+    assert MessageChain._is_special_plugin_text(text) is expected
+
+
+@pytest.mark.parametrize("text", [
+    "《流浪地球》有资源吗",
+    "，帮我搜索奥德赛",
+    "“有什么好看的电影推荐”",
+    "……这个怎么弄",
+    "！查询",
+    "？930441",
+    "＃930441",
+    "🔥123456",
+])
+def test_non_ascii_prefixed_text_keeps_normal_route(channel_authorization, monkeypatch, text):
+    """
+    中文标点、全角符号和 emoji 开头的问题不能被插件专用输入吞掉，必须保持原文进入
+    Agent 或传统命令路由。
+    """
+    _approve(channel_authorization[0], role="admin")
+    chain = MessageChain()
+    core = Mock(return_value=False)
+    plugin = Mock()
+    plugin.handle_text.return_value = False
+    dispatch = Mock()
+    monkeypatch.setattr(chain, "_handle_message_core", core)
+    monkeypatch.setattr(chain, "_plugin_input_interaction_handler", lambda: plugin)
+    monkeypatch.setattr(chain, "_dispatch_plugin_text", dispatch)
+    monkeypatch.setattr(chain, "_record_user_message", Mock())
+    monkeypatch.setattr(chain, "_mark_message_processing_started", Mock(return_value=None))
+    monkeypatch.setattr(chain, "_mark_message_processing_finished", Mock())
+    chain.handle_message(NotificationChannel.Telegram, "机器人A", "42", "成员", text)
+    dispatch.assert_not_called()
+    core.assert_called_once()
+    assert core.call_args.kwargs["text"] == text
 
 
 @pytest.mark.parametrize(("text", "callback"), [
@@ -1127,12 +1182,13 @@ def test_channel_download_pagination_filters_before_count_and_page(channel_autho
     from app.application.history import HistoryQueryService
     from app.db.adapters.history.download import TransactionalDownloadHistoryRepository
     from app.db.models.downloadhistory import DownloadHistory
+    from app.db.models.downloadtask import DownloadTask
 
     service, _, _ = channel_authorization
     member = _approve(service)
     first = service.principal(member.id)
     second = service.principal(_approve(service, source="机器人B").id)
-    db.add(
+    first_history, _, _ = db.add(
         DownloadHistory(
             path="/synthetic/first.mkv",
             type="电影",
@@ -1140,6 +1196,8 @@ def test_channel_download_pagination_filters_before_count_and_page(channel_autho
             username="旧用户名",
             owner_identity=first.notification_identity,
             task_reference="mp-task-" + "a" * 32,
+            downloader="qb",
+            download_hash="own-task",
             date="2026-11-16 10:00:00",
         ),
         DownloadHistory(
@@ -1158,6 +1216,10 @@ def test_channel_download_pagination_filters_before_count_and_page(channel_autho
             date="2026-11-18 10:00:00",
         ),
     )
+    db.add(DownloadTask(
+        downloader="qb", download_hash="own-task", owner_identity=first.notification_identity,
+        history_id=first_history.id,
+    ))
     repository = TransactionalDownloadHistoryRepository(sync_session=SessionFactory, async_session=async_session_scope)
     response = Response()
     records = asyncio.run(download_history(
@@ -1168,9 +1230,9 @@ def test_channel_download_pagination_filters_before_count_and_page(channel_autho
     ))
     assert [record.title for record in records] == ["自己的下载"]
     assert response.headers["X-Total-Count"] == "1"
-    references = ["mp-task-" + "a" * 32]
-    assert list(repository.get_owned_tasks(first.notification_identity, references)) == references
-    assert repository.get_owned_tasks(second.notification_identity, references) == {}
+    tasks = [("qb", "own-task")]
+    assert list(repository.get_owned_tasks(first.notification_identity, tasks)) == tasks
+    assert repository.get_owned_tasks(second.notification_identity, tasks) == {}
 
 
 def test_scheduled_execution_uses_current_delivery_and_stops_after_revocation(channel_authorization, db, monkeypatch):

@@ -300,6 +300,9 @@ ID 使用查询参数以兼容 Plex `/library/metadata/...` 条目路径。
 持有者。有在途变更或钩子时 `ready=false`，准备态数量仍由 `pending_count` 独立表达。
 插件变更竞争共享执行权时在副作用前明确拒绝；安装的逐插件或启动准入最多等待五秒。
 调用方超时、取消或停机超时不会终止第三方同步钩子，执行权、实例及数据库保留到真实结束。
+单插件操作的 `close`/`stop_service` 超过 30 秒仍未返回时，只隔离该插件：其它插件的配置保存与清理、
+重载、启停、安装和卸载可以逐个执行，影响全部插件的操作仍被拒绝，摘要继续报告卡住的钩子。
+该钩子返回时若仍有其它插件在变更，原操作不再继续卸载或加载，插件标记为加载失败，需稍后重新重载。
 遇到执行结果未知时先只读检查此摘要及插件实际状态，不能仅凭超时重复提交变更。
 
 ### 插件配置替换防护
@@ -365,7 +368,7 @@ Agent/MCP 网关要求更新对象非空，且拒绝把 `***` 等宿主脱敏占
 | 路由 | 版本 2 行为 |
 | --- | --- |
 | `POST /message/agent/sessions/prepare` | 正文只有 `session_id`。新会话首发前准备实例，保存首次别名，不执行对话。 |
-| `GET /message/agent/sessions/{session_id}` | 用规范 ID 打开已有会话。首次读取开启版本保护，保留原活动时间和标题，缺失时不创建。重复查询参数 `client_turn_id` 最多 100 个不同的规范 UUID。 |
+| `GET /message/agent/sessions/{session_id}` | 用规范 ID 打开已有会话，缺失时不创建。所有者首次读取开启版本保护，保留原活动时间和标题。超级管理员可只读查看其他主体和无归属会话。重复查询参数 `client_turn_id` 最多 100 个不同的规范 UUID。 |
 | `POST /message/agent/stream` | 普通输入、运行中补充、选择续流和传统命令均携带 `session_id`、独立的 `client_turn_id` 和 `expected_display_epoch`。重复的已准入轮次只回放回执。同一轮次的执行参数或实例冲突返回 `409`。 |
 | `POST /message/agent/callback` | 携带同样的身份字段和原按钮数据。现代选择返回 `selection_message_id` 和反馈回执，后续流使用另一轮次。传统按钮只转换命令，不生成执行回执。 |
 | `PUT /message/agent/sessions/{session_id}/display` | 显式编辑必须提供 `expected_display_epoch`、规范十进制字符串 `expected_display_revision` 和完整 `messages`。过期条件返回 `409`，不自动重试。 |
@@ -376,12 +379,16 @@ Agent/MCP 网关要求更新对象非空，且拒绝把 `***` 等宿主脱敏占
 `done`、排队、断流或 `is_processing=false` 均不能证明已保存，也不授权重新执行。恢复只读历史，不自动重发或覆盖整段展示。
 需要继续选择操作时，先按原续流轮次核对，现代选择还须显式复查执行领取状态。已领取时只读历史。
 
-版本 2 按当前主体和会话实例校验归属，用户名或管理员查看权限不授予其他主体的轮次操作权。
+版本 2 按当前主体和会话实例校验写入及轮次归属。超级管理员查看其他主体的历史时，查询的轮次一律返回 `unknown`。
 显式协商的成功、认证失败和校验错误响应均保留确认头、`Vary` 和 `Cache-Control: no-store`。
 CORS 暴露 History 与既有 Control 头。未知或重复协商头、未经协商的新增历史字段返回 `400`。
 严格展示请求拒绝重复消息 ID、未知字段和非有限数值。标题省略或 `null` 保留原值，显式空白按本次展示重新生成。
 消息列表为空表示明确清空。受保护会话的无版本 PUT 返回 `428`，普通写竞争返回 `409`。
 尚未保护的 v1 会话沿用既有合同，v1 响应不包含新元数据。
+
+`POST /api/v1/message/agent/upload` 返回的临时附件引用保存在当前实例的临时目录，后端进程重启后仍可读取。
+`GET /api/v1/message/agent/file/{file_id}` 只允许附件所有者下载。登记有效期为六小时，实例保留最近的 256 条登记。
+附件文件已清理、登记过期或请求人无权读取时，下载返回 `404`，消息文本仍可从会话读取。
 
 ### 资源搜索诊断
 
@@ -423,13 +430,13 @@ Web 影视精确与标题 SSE 的 `manual_paging=true` 模式在最终 `done` �
 ### 大集合查询窗口
 
 `POST /api/v1/media/status` 接受 1 至 50 个媒体身份/标题/年份/季号查询，按输入顺序返回
-`item_id`、对应本地缓存记录中的精确服务器名称 `server`、`subscribed` 与已确认身份的各季订阅模式 `seasons`。查询使用本地媒体库和
-当前用户可见订阅，不调用外部媒体服务器，不返回完整订阅表。影视入库查询未命中时，
-查询缓存或中心服务已有的 TMDB 关系，使用目标类型、ID 和季号再次查本地媒体库，
-不执行名称匹配或读取完整媒体详情。目标季未知时保留请求季约束，不用其它季代替。
-订阅原生身份未命中时，复用媒体身份转换查询共同 TMDB 身份；同一请求内复用订阅快照和转换结果。
-转换可能读取外部元数据，失败后仍保留标题、年份提示回退。普通用户仍受 owner 限制，
-音乐按实体类型隔离。该界面专用批量端点不新增 Agent 操作。
+`item_id`、对应本地缓存记录中的精确服务器名称 `server`、`subscribed` 与已确认身份的各季订阅模式 `seasons`。查询只读本地媒体库和
+当前用户可见的活动订阅，每批各读取一次候选列，按需跳过空集合。普通用户按已认证的账号身份过滤，
+音乐按实体类型隔离。影视可以复用本机尚未过期的 TMDB 关系，入库匹配按目标类型、标识和季号查询，
+目标季未知时保留请求季约束。订阅优先检查原生身份，再按已有的共同 TMDB 身份确认，最后保留标题、
+类型和年份的提示回退。标题回退不产生季模式。缓存未命中时不会请求中心、等待在途转换或读取外部详情，
+没有可用映射且标题不同的跨来源记录可能暂时无法确认。详情页主动查找和订阅创建仍可执行完整转换。
+该界面专用批量端点不新增 Agent 操作。
 
 `subscription.find` 也先按原生身份、再按共同 TMDB 身份查找；可通过 `episode_group`
 限定剧集组。创建影视订阅时，同用户、同类型、同季和同剧集组的跨源身份若已确认等价，
@@ -467,7 +474,8 @@ Web 影视精确与标题 SSE 的 `manual_paging=true` 模式在最终 `done` �
 分页只限制明细构造和响应，不改变底层缓存读取语义。
 
 `GET /api/v1/subscribe/calendar?start=2026-10-01&end=2026-11-01&page=1&count=50`
-面向日历界面，按真实播出/上映日期过滤后排序、分页，返回 `items` / `total`。
+面向日历界面，按日期过滤后排序、分页，返回 `items` / `total`。
+电影优先使用最早数字发行日，缺少有效数字发行记录时沿用上映日。电视剧使用分集播出日。
 `start` 包含当天，`end` 不包含当天，跨度最多 93 天，每页最多 200 条。
 每项仅含订阅展示/入库摘要、日期、分集标题/集号及片长，不包含窗口外分集、简介和演职人员。
 普通用户只能查询自己的订阅，管理员可查询全部；音乐订阅不进入影视日历。
@@ -485,13 +493,30 @@ Web 影视精确与标题 SSE 的 `manual_paging=true` 模式在最终 `done` �
 ### 通知文字模板管理
 
 以下 REST 管理入口均要求系统管理员，沿用 `Response` envelope；本次不增加 MCP operation。
-`NotificationTemplates` 仍为单个系统配置项，值为四场景（`organizeSuccess`、`downloadAdded`、
-`subscribeAdded`、`subscribeComplete`）到文字模板对象的映射。对象仅允许 `title`、`text`、
+`NotificationTemplates` 仍为单个系统配置项，值为模板键到文字模板对象的映射。模板键包括四个场景
+（`organizeSuccess`、`downloadAdded`、`subscribeAdded`、`subscribeComplete`）、通用插件通知
+`pluginMessage` 和插件覆盖 `pluginMessage:<插件ID>`。对象仅允许 `title`、`text`、
 `rich_message` 三个字符串字段。自定义富文本固定采用受限 HTML；系统或插件业务消息继承的
 Markdown 在后端保留其内部格式。配置、默认源码、预览与试发请求及响应均不暴露格式标识字段。
 缺省继承代码默认来源，空字符串显式清空，`null`、未知字段、
 未知场景和旧 Python/JSON 源码字符串均拒绝。
 标题和普通正文至少保留一个非空来源，可继承默认；仅提供富文本而显式清空两者的草稿无效。
+
+插件通知模板的规则如下：
+
+- 只有插件发送时指定了 `notice_type`，消息才按插件通知模板生成文字。带附件、原图（`native_image`）或作为交互回复的消息不套用模板。未配置任何插件模板时原样发送插件内容。
+- `<插件ID>` 是源插件 ID，规则与插件实例 ID 相同。分身发送的通知使用源插件的覆盖，插件未安装时也可以保存覆盖。
+- 插件覆盖与 `pluginMessage` 逐字段合并，覆盖中的字段优先。合并后仍须有标题或普通正文来源。
+- 通知类型不单独占用模板键，模板用 `{% if notice.type == 'pause' %}` 分支。
+- 保存时剔除没有任何字段的插件覆盖，整份配置最多 128 个键。
+- 模板渲染或上下文构建失败时发送插件原内容，不改写为场景提示。
+- 模板变量 `notice` 包含 `title`、`text`、`image`、`link`（缺失为空串）、`plugin_id`、`instance_id`、
+  `plugin_name`、`type`，以及结构化内容的 `content_title`、`fields`、`links`、`blocks`、`footer`。插件传入 `mediainfo`
+  或 `meta` 时另有对应的媒体变量，插件的 `template_vars` 放在顶层，同名时优先于宿主默认变量。
+- 自定义 `text` 或 `rich_message` 后，该条通知不再使用结构化内容：Telegram 使用自定义富文本，其他渠道使用
+  标题和普通正文（仅自定义 `rich_message` 时，飞书、Slack、企业微信机器人等其他渠道也会随之回退到普通正文，
+  如需同步调整其他渠道排版请一并编辑 `text`）。只自定义 `title` 时结构化内容保留，其标题替换为自定义标题，
+  Telegram 富文本显示该标题。
 
 - `GET /api/v1/system/setting/NotificationTemplates` 返回 `data: {value}`。通知模板编辑器通过下方 context 接口读取完整配置及其修订标识。
 - `POST /api/v1/system/setting/NotificationTemplates?expected_revision=<revision>` 的 JSON body
@@ -499,12 +524,25 @@ Markdown 在后端保留其内部格式。配置、默认源码、预览与试�
   保存重新校验全部字段、Jinja2 语法和静态 HTML，拒绝没有标题及普通正文来源的配置；在同一短事务核对修订并提交一条配置记录，过期返回 HTTP 409。
   省略修订拒绝保存。通用 `/system/settings` 与 `config.system.update` 更新该项也必须提供
   既有 `expected_revision` 字段，合并操作同样校验最终完整映射，不能绕过约束。
+- `GET /api/v1/system/notification/template/plugin/types` 返回 `{plugins, orphans}`。`plugins` 列出已加载且声明了
+  通知类型的源插件，每项含 `plugin_id`、`plugin_name`、`plugin_icon`、`types: [{type, name, description}]`，
+  以及是否已保存覆盖的 `configured`。`orphans` 列出已保存覆盖、但对应插件未加载或未声明通知类型的插件 ID。
+  插件可以不声明类型而直接发送带 `notice_type` 的通知，此时覆盖仍然生效，删除前应确认。
+- 路径和请求体中的 `template_type` 均接受上述模板键，非法键返回 HTTP 422。插件模板键的 context、options、
+  preview 和 test 规则如下：
+  - 来源是插件声明的示例，`source_label` 为「插件通知示例」。选项 `id` 为 `<插件ID>:<通知类型>`，
+    `label` 为插件名与类型名称。
+  - `pluginMessage` 列出全部插件的示例，`pluginMessage:<插件ID>` 只列该插件的示例。
+  - `query` 按选项名称字面匹配，`media_type` 不参与筛选。
+  - 示例声明了 `media_scene` 时，预览从该场景最近一条真实记录还原元数据和媒体信息，按插件通知的方式生成
+    媒体变量，不带入该场景专属的站点、季集等变量。变量不合法的示例不列出。
+  - 插件覆盖的草稿与已保存的 `pluginMessage` 逐字段合并后预览和试发。
 - `GET /api/v1/system/notification/template/{template_type}/context` 返回 `defaults`、`source_label`
   和当下为空的变量路径目录 `variables: []`；用户选择记录或填写上下文后，预览响应的 `variables`
   根据实际安全变量值生成。目录不含示例、变量说明或类型标签，也不列出缺失或值为 `null` 的路径。
   每个场景固定使用各自来源，`source_label` 只用于展示来源名称，不提供来源切换参数。
   默认模板由代码维护，不写回用户配置。响应同时返回
-  `configuration: {value, revision}`，其中 `value` 为四场景完整已保存配置，未配置时为 JSON `null`；
+  `configuration: {value, revision}`，其中 `value` 为全部模板键的完整已保存配置，未配置时为 JSON `null`；
   `revision` 从同一次读取的原始持久值生成，`value` 只导出三字段配置。打开编辑器仅需此请求初始化配置和上下文，不再单独查询 `/system/setting/NotificationTemplates`；保存仍提交完整映射并携带该修订号。
   记录列表与预览继续独立查询，初始化不会自动渲染或投递。
   仅管理员可用；有真实记录时另返回 `default_record: {id, label, media_type?}`，与列表选项共用结构。
@@ -571,7 +609,7 @@ Markdown 在后端保留其内部格式。配置、默认源码、预览与试�
 季号等整数键在模板中用 `{{ __mediainfo__.season_years[3] }}` 读取，在 JSON 快照中对应字符串键 `"3"`。
 目录对含连字符等特殊字符、纯数字字符串或与字典方法同名的键使用带引号的索引，例如
 `__mediainfo__.raw_data["artist-credit"]` 和 `__mediainfo__.raw_data["items"]`。
-不能直接引用的顶层名称仍保留在 `variable_values` 中，目录不列出。`range` 始终表示模板内置函数。
+不能直接引用的顶层名称仍保留在 `variable_values` 中，目录不列出。`range`、`namespace`、`dict`、`cycler`、`joiner` 和 `lipsum` 优先使用模板内置函数，手填同名变量不会覆盖它们。
 使用实际 Jinja 根名称，不提供 `media.title` 等额外别名，不求值方法、过滤器或循环局部变量。
 模板语法、渲染或富文本转换失败但已成功构造上下文时，响应仍带同一快照；非法上下文等
 HTTP 400 请求不返回快照。失败响应统一为 `message: null`，不返回未通过校验的草稿正文；
@@ -579,14 +617,16 @@ HTTP 400 请求不返回快照。失败响应统一为 `message: null`，不返�
 `context` 描述接口仍只提供默认记录引用和变量目录，不返回 `variable_values`；记录选择、草稿或
 覆盖值变化后复用下一次预览响应刷新缓存，鼠标移动无需请求后端。编辑器初始化、分页和仅手填变量时不查询媒体源。
 预览和试发只对选中的记录按 `media_source`、`media_id` 和类型补充媒体详情。优先使用识别缓存，
-未命中时可能访问媒体源。`category`、`vote_average`、`actors`、`overview` 与正式通知使用同一构建逻辑。
+未命中时可能访问媒体源。`category`、`vote_average`、`actors`、`season_actors`、`overview` 与正式通知使用同一构建逻辑；
+电视剧场景下 `season_actors` 按当前季取前 5 位演员（豆瓣按季条目直接复用当季演员，TMDB 补查当季演职人员），电影或缺失季演员时回退到 `actors`。
 识别失败或身份不完整时采用记录摘要，缺失的演员等信息不会凭空补齐。手填变量始终优先。
 活动订阅的指定分类按当前策略解析。已完成订阅、下载和整理优先使用记录保存的生效分类，缺少分类时使用识别结果。
 电视剧整理预览和试发还会按可用的 TMDB 标识、季号和剧集组查询当季剧集，支持第零季特别篇。
 查询成功时可用 `__episodes_info__` 和 `total_episodes`，匹配到对应集时可读 `episode_title` 和 `episode_date`。
 查询失败仍可使用历史季集。整理场景不自动提供 `fileExt`，有记录时可读 `__transferinfo__.fileitem.extension`。
 系统图片依次使用匹配媒体的新背景图、新海报和记录图片。模板的 `poster`、`backdrop` 各自回退到
-记录中的对应图片，手填展示变量不改变系统图片。
+记录中的对应图片，手填展示变量不改变系统图片。电视剧场景还会按当前季号提供 `season_poster`（`w500` 规格），
+缺失季海报或电影场景回退到 `poster`。
 `errors` 用 `field: title|text|rich_message` 定位编辑区，富文本格式问题也定位 `rich_message`，仅在能定位到原始模板时返回从 1 开始的行列。渲染后 HTML 或静态分支转换改变了错误位置时只标明字段。
 `message.format` 是实际使用格式；富文本不可用时返回普通标题和正文及降级原因。
 `encoded_chunks` 使用正式 Telegram 转换和分段规则，只供协议诊断，不能直接插入浏览器 DOM。
@@ -614,9 +654,12 @@ HTML 仅供 Telegram，其他渠道继续使用普通标题、正文或其结构
 含跨行单元格的表格整体保持在一个分段，不能完整容纳时拒绝发送，不把后续行改成独立表格。
 其余任意属性、class、style、事件、表单及特殊链接协议均拒绝。
 
-HTML 动态文本及属性自动转义，静态标签、宏和捕获块保留转义语义；禁止 `safe` 和修改 autoescape。
+HTML 动态文本及属性默认自动转义，静态标签、宏和捕获块保留转义语义。`safe` 可将可信的 HTML 片段标记为已转义，
+例如 `{{ '<b>%s</b>' | safe | format(title_year) }}` 保留加粗标签并转义标题。不要对来自外部的标题、描述或链接直接使用 `safe`。
+最终 HTML 仍须通过标签、属性、链接和结构检查，模板不能修改 `autoescape`。
 保存、预览和试发按路径检查标签、属性及可确定的 HTML 结构。重复条件在同一变量作用域内采用一致的选值。
-静态路径组合最多 128 条，超限拒绝草稿。宏和捕获块生成的结构按实际插入位置校验，动态 `src`、编号和最终结构均在渲染后复验。源文最多 128 KiB、
+独立闭合的条件片段分别校验。跨条件结构的静态组合超过 128 条时，保存仍检查各分支内可识别的标签与属性，
+其余结构按实际输出校验。宏和捕获块按实际插入位置校验，动态 `src`、编号和最终结构均在渲染后复验。源文最多 128 KiB、
 5000 解析事件，词法扫描深度最多 64 层；完整结构遵守官方 16 层协议嵌套限制。
 各 Telegram 分段保守限制规范源码 32 KiB、500 区块（含嵌套块、列表项、表格行及隐式段落）、50 媒体。
 代码块、引用和折叠整体分段；列表只在完整 `li` 边界拆分，显式保留后段编号、倒序和样式，
@@ -634,7 +677,7 @@ tracked/outbox 仅为单段且回退正文不超过 4096 字符的富文保留�
 和安全回退纳入分段摘要，保留已确认与未知进度。
 普通视图也校验完整富文本草稿；任一字段失败不使用正式通知的默认回退冒充草稿有效。
 
-正式通知和预览使用同一个有界 Jinja 沙箱。对象属性、循环、常用过滤器及字典只读查询继续可用；
+正式通知和预览使用同一个有界 Jinja 沙箱。每个字段只可修改自己引用的展示数据副本；
 `__meta__`、`__mediainfo__`、`__torrentinfo__`、`__transferinfo__`、`__episodes_info__`
 提供模型声明的公开字段和计算属性快照，排除私有属性、动态挂载的字段及方法。
 种子对象排除 `site_cookie`、`enclosure` 和 `search_resource_id`。文件项及子项排除 `pickcode`、`url` 和 `thumbnail`。
@@ -656,15 +699,35 @@ tracked/outbox 仅为单段且回退正文不超过 4096 字符的富文保留�
 来源应避免在详情地址中携带凭据，否则这些内容也会进入通知。渠道的富文本链接规则仍然生效。
 手填 `torrent_page_url` 或 `detail_link` 会同步更新对应对象属性，清空时移除旧链接。
 富文本可用 `{% if torrent_page_url %}<a href="{{ torrent_page_url }}">{{ site_name }}</a>{% else %}{{ site_name }}{% endif %}`。
-`attr`、`format`、`safe` 过滤器、
-字符串 `%` 格式化、业务方法与容器修改不开放。依赖这些危险能力的历史模板需要调整，
-迁移在转换旧字面量后还会执行新运行时的静态语法校验；不兼容场景以 `incompatible_template`
-恢复默认并记录原文，避免旧模板阻塞其他场景保存。模板在真实上下文中的渲染预算仍独立检查。
-升级迁移逐字段识别 V3 原始默认文案并保留继承，仅保存用户改动。
-旧配置中非空 `rich_message` 采用原有 Markdown 合同，迁移恢复该场景默认并以
-`legacy_rich_message` 原因记录原文，不把旧富文本直接解释成 HTML；可靠的普通文字字段
-仍按场景整体转换，超过新字段 32768 字符上限的场景以 `field_too_long` 恢复默认并记录原文，
-不会留下新运行时拒绝且阻塞其他场景保存的配置；其余无法可靠转换的场景恢复默认。
+
+模板可用 `namespace()` 在循环间保存状态，`dict()` 构造字典，`cycler()` 轮换值，`joiner()` 按需添加分隔符。
+字符串支持 `.strip()`、`.split()`、`.replace()`、`.startswith()` 等方法。`attr` 可按名称读取公开属性。
+`{{ '%.1f' % vote_average }}`、`{{ '%.1f' | format(vote_average) }}` 和 `{{ '{:.1f}'.format(vote_average) }}`
+均可格式化评分。宽度、精度和累计结果受字段预算限制。
+列表和字典可以就地修改，例如 `{% set _ = tags.append('新标签') %}`。同一字段内所有列表的 `append`
+共用追加预算，清空或切换列表不会重置预算。修改只在当前字段生效，
+不影响其他字段、预览变量目录或原始业务记录。模板不能调用业务对象的方法。
+`do` 可执行调用而不输出返回值。循环中用 `continue` 跳过当前项，用 `break` 提前结束当前循环。
+下载通知的 `labels` 是以空格连接的展示文本。要只显示前三个非空标签，可直接遍历 `__torrentinfo__.labels` 数组。
+
+```jinja2
+{% set result = [] %}
+{% for tag in (__torrentinfo__ and __torrentinfo__.labels) or [] %}
+  {% set label = tag.strip() %}
+  {% if not label %}{% continue %}{% endif %}
+  {% do result.append(label) %}
+  {% if result | length == 3 %}{% break %}{% endif %}
+{% endfor %}
+{{ result | join(' / ') }}
+```
+
+首次执行 `f2a6c8e1d903` 时，只迁移 V3 模板的标题 `title` 和正文 `text`，忽略其他字段。
+原始默认文案继续继承系统默认，自定义标题和正文分别按当前保存规则静态校验。
+语法不兼容（`incompatible_template`）、超过 32768 字符（`field_too_long`）或转义含义不明确的字段
+不启用。无法解析的场景或缺少普通文字来源的场景使用默认内容。迁移不执行模板，升级后请用真实记录预览。
+
+本次迁移只更新 `NotificationTemplates`，不另存旧模板。错误日志记录原因和可定位的场景、字段，
+不打印模板原文。如需保留旧文案，请在升级前自行导出。已执行过该修订的数据库不会重复转换。
 
 每字段源码最多 32768 字符，语法树最多 4096 节点／64 层；上下文最多 10000 节点／16 层，
 累计文本及字段输出各限制为 131072 字符，整数最多 128 位。每字段执行预算为 50000 步，
@@ -823,6 +886,8 @@ FUSE 重挂载仅设备号变化时，同路径文件的 inode、大小、类型
 | 请求类型 | `Content-Type: application/json` |
 | 接受类型 | 客户端可发送 `Accept: application/json, text/event-stream`；当前服务端以 JSON 返回调用结果 |
 | Schema 模式 | 默认 `full`；客户端无法处理大型 Schema 时，增加 `X-MCP-Schema-Mode: compact`，详见[参数合同](#3-获取和使用参数合同) |
+| 客户端标识（可选） | `X-MCP-Client-Id: <稳定客户端 ID>`（支持 `[A-Za-z0-9._:@/-]`，最长 64 字符），用于多客户端共用全局 `API_TOKEN` 时区分调用来源并生成稳定的 `mcp-api:<client_id>` 会话标识 |
+| 会话标识（可选） | `initialize` 响应会下发 `Mcp-Session-Id` 响应头；后续请求携带该请求头可把握手时的 `clientInfo` 持续关联到 `tools/call` 与审计记录，`DELETE /api/v1/mcp` 可主动释放 |
 
 客户端必须能够配置远程 HTTP MCP URL 和自定义请求头。不同客户端的配置文件格式不同，将上述值填入其对应配置项即可。这里的服务地址是 HTTP 入口，不是本地进程启动命令。
 
@@ -835,14 +900,18 @@ FUSE 重挂载仅设备号变化时，同路径文件的 inode、大小、类型
 认证补充：
 
 - MCP 支持两类密钥，不使用网页登录的 Bearer JWT，也不提供 OAuth 登录流程：
-  1. **实例级 `API_TOKEN`**：管理员级集成入口，可访问全部 MCP 暴露工具及管理员操作，要求实例存在有效超级管理员账号；无法设置请求头的客户端兼容 `.../api/v1/mcp?apikey=<API_TOKEN>`，优先使用请求头避免进入 URL 日志。
+  1. **实例级 `API_TOKEN`**：管理员级集成入口，默认可访问全部 MCP 暴露工具及管理员操作，要求实例存在有效超级管理员账号；无法设置请求头的客户端兼容 `.../api/v1/mcp?apikey=<API_TOKEN>`，优先使用请求头避免进入 URL 日志。支持在系统配置中设置 `API_TOKEN_LABEL` 为全局令牌命名，并可通过 `MCP_API_TOKEN_WRITE_ENABLE=false` 将全局令牌在 MCP 侧切换为只读模式（实时生效，仅开放只读诊断工具及 `SAFE_READ` 类 `moviepilot_api` 操作，同时拒绝 `show_secrets` 敏感读取）。
   2. **用户级个人 MCP API 密钥（`mpm_` 前缀）**：由真实本地网页登录用户通过 `GET/POST/DELETE /api/v1/mcp/keys` 自助签发与吊销（超级管理员可通过 `GET /api/v1/mcp/keys/users/{user_id}` 与 `DELETE /api/v1/mcp/keys/users/{user_id}/{key_id}` 审计并吊销他人密钥）。完整密钥仅在创建响应返回一次，数据库仅保存 SHA-256 摘要，不支持 URL 查询参数传递，也不能调用普通 REST 或密钥管理接口。
+- **调用方归因与写操作审计**：
+  - 全局 `API_TOKEN` 与个人 `mpm_` 密钥通过 `/api/v1/mcp`（JSON-RPC）或 `/api/v1/mcp/tools/call`（REST）执行工具时，均会输出脱敏审计日志（包含令牌标签或个人密钥信息、稳定 `session_id`、`client_id`、`clientInfo`、直连来源 IP、`User-Agent`、工具/操作标识、耗时与脱敏参数摘要），并追加写入有界轮转的 `LOG_PATH/mcp_audit.jsonl`。
+  - 写操作及非只读副作用工具还会同步写入 `agentinvocation` 持久回执（含 `invocation_id`、归因后的 `session_id`、参数摘要与终态）。
+  - 本地网页登录的超级管理员可通过 `GET /api/v1/mcp/audit` 倒序检索审计记录（支持 `only_writes`、`auth_mode`、`tool_name`、`operation_id`、`client_id`、`session_id`、`outcome`、`since`、`limit` 筛选）；该接口仅面向本地网页超管，不开放给 `API_TOKEN`、个人 MCP 密钥或渠道令牌，也不增加 MCP operation。
 - 个人 MCP 密钥在每次请求时实时核验有效期、不可变账号身份、账号启用状态与最新网页权限，并支持按密钥收敛权限（`read_only` 只读模式与 `scopes` 分类子集，取账号实时权限与密钥范围的交集，只收敛不提权）：
   - 普通用户的个人密钥以及开启 `read_only` 或限定 `scopes` 的降权密钥（即使归属超级管理员）仅暴露受实时权限约束的 `moviepilot_api`，其 `oneOf` 合同与 `operation_id` 枚举按有效权限（及只读约束）裁剪，并在执行时复核；下载器/媒体服务器/数据库原生工具、宿主机工具和未声明非管理员权限的插件工具不可见且不可调用。
   - 未降权的超级管理员个人密钥保留完整 MCP 工具能力，同时支持按客户端独立吊销与设置有效期。
   - 权限收紧、账号停用或密钥吊销后，下一次 MCP 请求立即失效；每把个人密钥受独立滑动窗口限流保护（默认 120 次/分钟，超限返回 HTTP `429` 与 `Retry-After`），并记录脱敏调用审计日志。
 - Streamable HTTP 入口校验浏览器 `Origin` 请求头：非浏览器客户端（无 `Origin`）直接放行，携带 `Origin` 时仅放行同源、本机回环到回环及已配置的 `APP_DOMAIN`，其余返回 HTTP `403` 防范 DNS Rebinding。
-- `tools/list` 与 `/mcp/tools` 为每个工具附带 MCP 行为提示注解 `annotations`（`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`）；只读个人密钥下的 `moviepilot_api` 声明为 `readOnlyHint: true`。
+- `tools/list` 与 `/mcp/tools` 为每个工具附带 MCP 行为提示注解 `annotations`（`readOnlyHint` / `destructiveHint` / `idempotentHint` / `openWorldHint`）；只读个人密钥或关闭 `MCP_API_TOKEN_WRITE_ENABLE` 时的 `moviepilot_api` 声明为 `readOnlyHint: true`。
 - 每个请求都需要认证，包括初始化、发现工具和终止会话。
 - 写操作的用户授权由调用方负责取得；不要假设 MCP 会弹出 MoviePilot 内置 Agent 的确认界面。使用全局 `API_TOKEN` 时，隐藏工具只收敛暴露面，不构成权限隔离。
 

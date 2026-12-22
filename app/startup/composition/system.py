@@ -7,9 +7,11 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, List
+from urllib.parse import urlparse
 
 import aiofiles
 from anyio import Path as AsyncPath
@@ -223,28 +225,114 @@ class _PluginMarketAdapter(PluginMarketPort):
 
     def __init__(self, settings: RuntimeSettingsService) -> None:
         """
-        保存代理与 User-Agent 设置提供器。
+        保存代理、GitHub 镜像与请求头设置提供器。
         """
         self._settings = settings
 
     async def fetch(self, url: str) -> MarketFetchResult:
         """
-        读取 Wiki 文本并把解析异常收敛为空仓库列表。
+        按镜像站、Contents API 与原始地址顺序读取 Wiki 文本。
+
+        镜像返回验证页或空清单时继续降级，全部失败后仍保留原有状态码合同。
         """
-        response = await AsyncRequestUtils(
-            ua=self._settings.get("USER_AGENT"),
-            proxies=self._settings.get("PROXY"),
-            timeout=30,
-            accept_type="text/plain,*/*",
-        ).get_res(url)
-        if response is None:
+        proxies = self._settings.get("PROXY")
+        last_response = None
+        for target_url, headers, bypass_proxy in self._wiki_routes(url):
+            request = self._wiki_request(
+                headers=headers,
+                proxies=proxies,
+                bypass_proxy=bypass_proxy,
+            )
+            try:
+                response = await request.get_res(target_url, raise_exception=True)
+            except Exception:  # noqa: BLE001
+                continue
+            if response is None:
+                continue
+            last_response = response
+            if response.status_code == 200:
+                repos = extract_plugin_market_repos_from_wiki(response.text)
+                if repos:
+                    return MarketFetchResult(status_code=200, repos=repos)
+        if last_response is None:
             return MarketFetchResult(status_code=None, repos=[])
         repos = (
-            extract_plugin_market_repos_from_wiki(response.text)
-            if response.status_code == 200
+            extract_plugin_market_repos_from_wiki(last_response.text)
+            if last_response.status_code == 200
             else []
         )
-        return MarketFetchResult(status_code=response.status_code, repos=repos)
+        return MarketFetchResult(status_code=last_response.status_code, repos=repos)
+
+    def _wiki_routes(self, url: str) -> list[tuple[str, dict[str, str], bool]]:
+        """
+        返回 Wiki 清单的出口顺序：镜像站、Contents API、原始地址。
+
+        :param url: 已通过来源校验的 Wiki raw 地址
+        :return: 请求地址、附加请求头与是否绕过部署代理
+        """
+        routes: list[tuple[str, dict[str, str], bool]] = []
+        mirror = str(self._settings.get("GITHUB_PROXY") or "").strip()
+        if mirror:
+            if not mirror.endswith("/"):
+                mirror += "/"
+            if not mirror.startswith(("http://", "https://")):
+                mirror = f"http://{mirror}"
+            routes.append((f"{mirror}{url}", {}, True))
+        api_url = self._wiki_api_url(url)
+        github_headers = self._settings.get("GITHUB_HEADERS")
+        if api_url and isinstance(github_headers, dict) and github_headers.get("Authorization"):
+            routes.append(
+                (
+                    api_url,
+                    {**github_headers, "Accept": "application/vnd.github.raw"},
+                    False,
+                )
+            )
+        routes.append((url, {}, False))
+        return routes
+
+    @staticmethod
+    def _wiki_api_url(url: str) -> str | None:
+        """
+        将 raw.githubusercontent.com 的 Wiki 文件地址转换为 Contents API 地址。
+
+        :param url: 待转换的原始文件地址
+        :return: 可用的 Contents API 原文地址；无法推导时为 None
+        """
+        parsed = urlparse(url)
+        parts = [part for part in parsed.path.split("/") if part]
+        if (
+            parsed.scheme != "https"
+            or (parsed.hostname or "").lower() != "raw.githubusercontent.com"
+            or len(parts) < 4
+        ):
+            return None
+        owner, repo, branch, *path_parts = parts
+        path = "/".join(path_parts)
+        return f"https://api.github.com/repos/{owner}/{repo}/contents/{path}?ref={branch}"
+
+    def _wiki_request(
+        self,
+        *,
+        headers: dict[str, str],
+        proxies: Any,
+        bypass_proxy: bool,
+    ) -> AsyncRequestUtils:
+        """
+        构造单个出口的 Wiki 请求客户端。
+
+        :param headers: 非空时使用的完整请求头，供 Contents API 携带认证
+        :param proxies: 部署代理设置
+        :param bypass_proxy: 是否跳过部署代理，供镜像站出口使用
+        """
+        if headers:
+            return AsyncRequestUtils(headers=headers, proxies=proxies, timeout=30)
+        return AsyncRequestUtils(
+            ua=self._settings.get("USER_AGENT"),
+            proxies=None if bypass_proxy else proxies,
+            timeout=30,
+            accept_type="text/plain,*/*",
+        )
 
 
 class _ConfigurationEventAdapter(ConfigurationEventPort):
@@ -342,24 +430,81 @@ class _ReleaseCatalogAdapter(ReleaseCatalogPort):
     通过 GitHub API 读取主程序 Release 列表。
     """
 
+    _RELEASES_URL = "https://api.github.com/repos/jxxghp/MoviePilot/releases"
+    _MAX_ATTEMPTS = 3
+    _RETRY_BASE_DELAY = 0.5
+    _CACHE_TTL_SECONDS = 300.0
+    _STALE_CACHE_TTL_SECONDS = 3600.0
+
     def __init__(self, settings: RuntimeSettingsService) -> None:
         """
-        保存 GitHub 代理与请求头设置提供器。
+        保存 GitHub 代理与请求头设置提供器，并初始化进程内缓存。
         """
         self._settings = settings
+        self._lock = asyncio.Lock()
+        self._cached_releases: list[dict[str, Any]] | None = None
+        self._cached_at: float = 0.0
 
     async def list(self) -> list[dict[str, Any]] | None:
         """
-        读取有效 JSON 列表，失败时返回空值。
+        读取 Release 列表。
+
+        成功结果在短时间内复用；请求失败时退回一小时内的旧缓存。
         """
-        response = await AsyncRequestUtils(
-            proxies=self._settings.get("PROXY"),
-            headers=self._settings.get("GITHUB_HEADERS"),
-        ).get_res("https://api.github.com/repos/jxxghp/MoviePilot/releases")
-        if response is None or response.status_code != 200:
+        cached = self._cached_releases
+        if cached is not None and time.monotonic() - self._cached_at < self._CACHE_TTL_SECONDS:
+            return cached
+        async with self._lock:
+            cached = self._cached_releases
+            if cached is not None and time.monotonic() - self._cached_at < self._CACHE_TTL_SECONDS:
+                return cached
+            releases = await self._fetch_releases()
+            if releases is not None:
+                self._cached_releases = releases
+                self._cached_at = time.monotonic()
+                return releases
+            if cached is not None and time.monotonic() - self._cached_at < self._STALE_CACHE_TTL_SECONDS:
+                return cached
             return None
-        payload = response.json()
-        return payload if isinstance(payload, list) else None
+
+    async def _fetch_releases(self) -> List[dict[str, Any]] | None:
+        """
+        请求 GitHub Release 列表，对网络异常、限流与 5xx 做退避重试。
+        """
+        for attempt in range(1, self._MAX_ATTEMPTS + 1):
+            delay = self._RETRY_BASE_DELAY * (2 ** (attempt - 1))
+            try:
+                response = await AsyncRequestUtils(
+                    proxies=self._settings.get("PROXY"),
+                    headers=self._settings.get("GITHUB_HEADERS"),
+                ).get_res(self._RELEASES_URL)
+            except Exception:
+                response = None
+            if response is not None:
+                status_code = getattr(response, "status_code", None)
+                if status_code == 200:
+                    try:
+                        payload = response.json()
+                    except Exception:
+                        return None
+                    return payload if isinstance(payload, list) else None
+                if status_code != 429 and not (isinstance(status_code, int) and status_code >= 500):
+                    return None
+                delay = max(delay, self._retry_after(response))
+            if attempt < self._MAX_ATTEMPTS:
+                await asyncio.sleep(delay)
+        return None
+
+    @staticmethod
+    def _retry_after(response: Any) -> float:
+        """
+        解析 Retry-After 响应头，非法或缺失时按零处理。
+        """
+        headers = getattr(response, "headers", None) or {}
+        try:
+            return min(max(float(headers.get("Retry-After") or 0), 0.0), 30.0)
+        except (TypeError, ValueError):
+            return 0.0
 
 
 class _RuntimeFeatureAdapter(RuntimeFeaturePort):
@@ -515,7 +660,7 @@ def compose_notification_template_preview_service(
     *, subscriptions: SubscriptionQueryService, history: HistoryQueryService,
 ) -> NotificationTemplatePreviewService:
     """
-    为管理预览注入记录查询、按身份识别媒体和正式通知发送入口。
+    为管理预览注入记录查询、按身份识别媒体、插件通知类型目录和正式通知发送入口。
 
     :param subscriptions: 请求级订阅公开查询服务
     :param history: 请求级历史公开查询服务
@@ -523,8 +668,10 @@ def compose_notification_template_preview_service(
     """
     from app.adapters.external.telegram import TelegramTemplateFormat
     from app.application.messaging.template.preview import NotificationTemplatePreviewService
+    from app.application.plugin.runtime import get_plugin_manager
     from app.chain.media import MediaChain
     from app.chain.tmdb import TmdbChain
+    from app.schemas.types import MediaType
 
     async def recognize(meta: MetaVideo | MetaMusic) -> MediaInfo | MusicInfo | None:
         """
@@ -555,6 +702,20 @@ def compose_notification_template_preview_service(
         except (OSError, RuntimeError, ValueError):
             return []
 
+    async def season_detail(tmdb_id: int, season: int) -> dict[str, Any]:
+        """
+        按 TMDB 标识与季号读取当季详情字典，来源不可用时返回空字典。
+
+        :param tmdb_id: 电视剧的 TMDB 标识
+        :param season: 目标季，零表示特别篇
+        :return: 当季详情字典，查询失败时为空字典
+        """
+        try:
+            detail = await TmdbChain().async_tmdb_info(tmdbid=tmdb_id, mtype=MediaType.TV, season=season)
+        except (OSError, RuntimeError, ValueError):
+            return {}
+        return detail if isinstance(detail, dict) else {}
+
     async def send(message: Message) -> None:
         """
         通过既有异步正式入口，沿用通知开关、接收范围和结果记录。
@@ -565,5 +726,6 @@ def compose_notification_template_preview_service(
 
     return NotificationTemplatePreviewService(
         subscriptions=subscriptions, history=history, recognize=recognize, season_episodes=season_episodes,
-        send=send, formatter=TelegramTemplateFormat(),
+        season_detail=season_detail, send=send, formatter=TelegramTemplateFormat(),
+        plugin_catalog=lambda: get_plugin_manager().get_plugin_notification_types(),
     )

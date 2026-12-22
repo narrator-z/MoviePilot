@@ -563,7 +563,14 @@ _RESTART_REQUIRED_GROUPS = {
 }
 # 所在分组需要重启，但由调用方逐次读取、修改后立即生效的例外项。
 _IMMEDIATE_SETTINGS_IN_RESTART_GROUPS = frozenset(
-    {"API_DOCS_ENABLE", "VAPID_PUBLIC_KEY", "VAPID_PRIVATE_KEY", "VAPID_SUBJECT"}
+    {
+        "API_DOCS_ENABLE",
+        "API_TOKEN_LABEL",
+        "MCP_API_TOKEN_WRITE_ENABLE",
+        "VAPID_PUBLIC_KEY",
+        "VAPID_PRIVATE_KEY",
+        "VAPID_SUBJECT",
+    }
 )
 
 
@@ -601,6 +608,8 @@ def _runtime_dependencies(key: str) -> tuple[str, ...]:
         return ("DOH_ENABLE",)
     if key in {"BANGUMI_API_DOMAIN", "BANGUMI_IMAGE_DOMAIN"}:
         return ("BANGUMI_PROXY_ENABLE",)
+    if key == "FANART_IMAGE_DOMAIN":
+        return ("FANART_ENABLE",)
     if key in {"WALLPAPER_IMAGE_URL", "CUSTOMIZE_WALLPAPER_API_URL"}:
         return ("WALLPAPER",)
     return ()

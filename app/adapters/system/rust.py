@@ -188,18 +188,61 @@ def parse_indexer_subtitles(
 
 def parse_rss_items(xml_text: str, max_items: int = 1000) -> Optional[List[dict[str, Any]]]:
     """
-    使用 Rust 解析 RSS/Atom 条目，不可用或异常时返回 None。
+    使用带显式副标题和标签提取的 Rust RSS 解析器，不可用时返回 None。
     """
     if not is_enabled():
         return None
+    parser = getattr(_moviepilot_rust, "parse_rss_items_with_extras_fast", None)
+    if not callable(parser):
+        return None
     try:
-        return cast(Optional[List[dict[str, Any]]], _moviepilot_rust.parse_rss_items_fast(xml_text, max_items))
+        return cast(Optional[List[dict[str, Any]]], parser(xml_text, max_items))
     except BaseException as err:
         _raise_non_rust_panic(err)
         logger.debug(f"Rust RSS解析失败，使用 Python 解析兜底：{err}")
         return None
 
 
+def build_cache_candidate_index(
+        rows: list[tuple[list[tuple[str, str]], list[str]]],
+) -> Optional[Any]:
+    """
+    构建订阅候选 Rust 紧凑索引，统一受 RUST_ACCEL 总开关控制。
+
+    :param rows: 每条候选的身份键和规范化标题
+    :return: Rust 索引句柄；开关关闭、扩展缺失或异常时返回 None
+    """
+    if not is_enabled():
+        return None
+    builder = getattr(_moviepilot_rust, "build_cache_candidate_index", None)
+    if not callable(builder):
+        return None
+    try:
+        return builder(rows)
+    except BaseException as err:
+        _raise_non_rust_panic(err)
+        logger.debug(f"Rust 候选索引构建失败，回退 Python：{err}")
+        return None
+
+
+def load_cache_candidate_index(payload: bytes) -> Optional[Any]:
+    """
+    恢复订阅候选 Rust 紧凑索引，统一受 RUST_ACCEL 总开关控制。
+
+    :param payload: 缓存中的紧凑索引字节串
+    :return: Rust 索引句柄；开关关闭、扩展缺失或异常时返回 None
+    """
+    if not is_enabled():
+        return None
+    loader = getattr(_moviepilot_rust, "load_cache_candidate_index", None)
+    if not callable(loader):
+        return None
+    try:
+        return loader(payload)
+    except BaseException as err:
+        _raise_non_rust_panic(err)
+        logger.debug(f"Rust 候选索引恢复失败，回退 Python：{err}")
+        return None
 def parse_metainfo(title: str, subtitle: Optional[str] = None, options: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
     """
     使用 Rust 从标题入口解析 MetaInfo，不可用或异常时返回 None。

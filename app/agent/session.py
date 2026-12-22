@@ -2,14 +2,16 @@
 Agent 会话队列、worker 与资源状态的唯一 owner。
 """
 
+from __future__ import annotations
+
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from typing import Any, Awaitable, Callable, Dict, List, Optional, cast
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, cast
 
-from app.agent.contracts import ReplyMode
+from app.agent.contracts import ReplyMode, SessionUsageSnapshot
+from app.agent.loader import get_moviepilot_agent_type
 from app.agent.memory import MemoryManager, memory_manager
-from app.agent.orchestrator import MoviePilotAgent, _SessionUsageSnapshot
 from app.agent.steering import SteeringInbox, SteeringMessage, SteeringStatusCallback
 from app.agent.terminal.ownership import TerminalScope, close_terminal_scope
 from app.application.agent import AgentDataContext
@@ -19,7 +21,11 @@ from app.runtime.execution import run_in_threadpool
 from app.runtime.log import logger
 from app.runtime.observability import record_metric
 from app.runtime.settings import get_runtime_setting
+from app.runtime.thread import ThreadHelper
 from app.schemas.types import NotificationChannel
+
+if TYPE_CHECKING:
+    from app.agent.orchestrator import MoviePilotAgent
 
 
 def _agent_task_metric_type(source: object, channel: object = None) -> str:
@@ -121,10 +127,12 @@ class _MessageTask:
     :param completion_future: 向排队调用方交付最终文本或异常的 Future；无需等待时为 None
     :param enqueued_at: 入队时的单调时钟秒数；尚未入队时为 None
     :param scheduled_run_id: 定时任务持久化运行标识；普通消息任务为 None
+    :param scheduled_origin_chat_id: 调度器从任务记录读取的原会话，仅用于结果投递
     :param execution_user_id: 宿主已验证的计划任务执行账号；普通会话为 None
     :param execution_user_identity: 执行账号的不可变身份；普通会话为 None
     :param authorization_id: 定时任务冻结的渠道授权身份，交互入口按当前渠道解析
     :param steering_status_callback: 报告运行中补充消息处理状态的回调
+    :param conversation_context: 随当前会话任务提交的临时参考正文
     :ivar steering_inbox: 宿主执行时绑定的补充消息队列，初始为 None，不接受构造输入
     :ivar terminal_scope: 宿主装配的终端所有权作用域；定时任务在初始化时绑定
     :ivar agent: 实际执行本任务的 Agent 实例；开始执行前为 None
@@ -156,10 +164,12 @@ class _MessageTask:
     completion_future: Optional[asyncio.Future[str]] = None
     enqueued_at: Optional[float] = None
     scheduled_run_id: Optional[str] = None
+    scheduled_origin_chat_id: Optional[str] = None
     execution_user_id: Optional[int] = None
     execution_user_identity: Optional[str] = None
     authorization_id: Optional[str] = None
     steering_status_callback: Optional[SteeringStatusCallback] = None
+    conversation_context: tuple[str, ...] = field(default=(), repr=False)
     steering_inbox: Optional[SteeringInbox] = field(default=None, init=False, repr=False)
     terminal_scope: Optional[TerminalScope] = field(default=None, init=False)
     agent: Optional[MoviePilotAgent] = field(default=None, init=False, repr=False)
@@ -267,7 +277,7 @@ class AgentSessionOwner:
         if agent:
             status = agent.get_session_status()
         else:
-            status = _SessionUsageSnapshot(
+            status = SessionUsageSnapshot(
                 model=get_runtime_setting('LLM_MODEL'),
                 context_window_tokens=(
                     get_runtime_setting('LLM_MAX_CONTEXT_TOKENS') * 1000
@@ -377,10 +387,12 @@ class AgentSessionOwner:
             agent_setup: Optional[Callable[[MoviePilotAgent], None]] = None,
             wait_for_completion: bool = False,
             scheduled_run_id: Optional[str] = None,
+            scheduled_origin_chat_id: Optional[str] = None,
             execution_user_id: Optional[int] = None,
             execution_user_identity: Optional[str] = None,
             authorization_id: Optional[str] = None,
             interaction_address: Optional[InteractionKey] = None,
+            conversation_context: tuple[str, ...] = (),
     ) -> str:
         """
         处理用户消息：同渠道的运行中补充输入进入当前上下文，其余消息按会话排队。
@@ -389,6 +401,8 @@ class AgentSessionOwner:
         :param execution_user_id: 宿主已验证的计划任务执行账号，不由模型或渠道输入指定
         :param execution_user_identity: 对应账号的不可变身份，避免删除后的用户主键复用
         :param authorization_id: 本轮定时执行绑定的渠道授权，不接受模型参数覆盖
+        :param scheduled_origin_chat_id: 定时任务记录中的原会话地址，不用于交互处理
+        :param conversation_context: 认证渠道提供的同会话参考，仅在实际执行期间有效
         """
         completion_future: Optional[asyncio.Future[str]] = (
             asyncio.get_running_loop().create_future() if wait_for_completion else None
@@ -417,10 +431,12 @@ class AgentSessionOwner:
             agent_setup=agent_setup,
             completion_future=completion_future,
             scheduled_run_id=scheduled_run_id,
+            scheduled_origin_chat_id=scheduled_origin_chat_id,
             execution_user_id=execution_user_id,
             execution_user_identity=execution_user_identity,
             authorization_id=authorization_id,
             interaction_address=interaction_address,
+            conversation_context=conversation_context,
         )
         async with self._lifecycle_lock:
             if not self._accepting_tasks:
@@ -523,6 +539,7 @@ class AgentSessionOwner:
             images=task.images,
             files=task.files,
             original_message_id=task.original_message_id,
+            conversation_context=task.conversation_context,
         )
         return message is not None
 
@@ -757,23 +774,26 @@ class AgentSessionOwner:
         :param terminal_scope: 本轮绑定的独立终端作用域，没有时为 None
         :return: Agent 处理该补充消息后的结果文本
         """
-        return cast(
-            str,
-            await agent.process(
-                message.text,
-                images=list(message.images) or None,
-                files=list(message.files) or None,
-                has_audio_input=any(
-                    str(file.get("mime_type") or "").startswith("audio/")
-                    for file in message.files
+        from app.agent.evidence.scope import conversation_reference_scope
+
+        with conversation_reference_scope(message.conversation_context):
+            return cast(
+                str,
+                await agent.process(
+                    message.text,
+                    images=list(message.images) or None,
+                    files=list(message.files) or None,
+                    has_audio_input=any(
+                        str(file.get("mime_type") or "").startswith("audio/")
+                        for file in message.files
+                    ),
+                    terminal_scope=terminal_scope,
                 ),
-                terminal_scope=terminal_scope,
-            ),
-        )
+            )
 
     async def _process_message_internal(self, task: _MessageTask) -> str:
         """
-        实际处理单条消息
+        处理一条队列任务，在当前运行结束时释放本轮会话参考。
         """
         session_id = task.session_id
         existing_agent = self.active_agents.get(session_id)
@@ -799,8 +819,10 @@ class AgentSessionOwner:
             logger.info(
                 f"创建新的AI智能体实例，session_id: {session_id}, user_id: {task.user_id}"
             )
+            agent: MoviePilotAgent
             if task.agent_factory is None:
-                agent = MoviePilotAgent(
+                agent_type = await ThreadHelper().run(get_moviepilot_agent_type)
+                agent = agent_type(
                     session_id=session_id,
                     user_id=task.user_id,
                     channel=task.channel,
@@ -866,6 +888,7 @@ class AgentSessionOwner:
         agent.execution_user_id = task.execution_user_id
         agent.execution_user_identity = task.execution_user_identity
         agent.authorization_id = task.authorization_id
+        agent.scheduled_origin_chat_id = task.scheduled_origin_chat_id
         agent.interaction_address = task.interaction_address
         task.agent = agent
         inbox = self._session_steering_inboxes.get(session_id)
@@ -892,7 +915,10 @@ class AgentSessionOwner:
         steering_status_callback = self._build_steering_status_callback(task)
         await inbox.begin_run(steering_status_callback)
         try:
-            result = await agent.process(task.message, **process_kwargs)
+            from app.agent.evidence.scope import conversation_reference_scope
+
+            with conversation_reference_scope(task.conversation_context):
+                result = await agent.process(task.message, **process_kwargs)
             # 模型最终回合返回后仍可能有已入 inbox 的补充消息；按 FIFO 逐条取出
             # 并先执行当前消息再通知下一条 applied，避免连续补充消息提前关闭前段气泡或覆盖回复目标。
             while (message := await inbox.consume_one()) is not None:

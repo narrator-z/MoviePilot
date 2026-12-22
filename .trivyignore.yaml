@@ -458,3 +458,12 @@ vulnerabilities:
       - pkg:pypi/certifi
     expired_at: 2027-01-15
     statement: certifi 2026.6.17 comes from the pinned base image system pip; the project lockfile already pins a patched certifi (2026.10.19, above the 2026.10.18 fix) carrying the emSign root-certificate removal. MoviePilot outbound TLS verification uses the locked dependency, not the base-image system copy, so the affected code path is not reachable. This is the CVE-tracked counterpart of the already-ignored GHSA-6q48-6c7w-9gw2; Trivy matches ignore rules by id, so both ids need an entry. Suppressed pending the next base-image refresh. Reassess when this exception expires.
+  # v3.0.95 supply-chain drift (2026-12): the rclone/rclone:latest stage ships
+  # golang.org/x/net v0.62.0; upstream rclone has no release carrying the 0.64.0 fix yet.
+  - id: CVE-2026-97044
+    paths:
+      - usr/bin/rclone
+    purls:
+      - pkg:golang/golang.org/x/net@v0.62.0
+    expired_at: 2027-02-15
+    statement: golang.org/x/net v0.62.0 is embedded in the rclone binary copied from the rclone/rclone base stage; no published rclone release carries the 0.64.0 fix yet. CVE-2026-97044 is a net/http denial of service reached only through attacker-controlled DNS label lengths, and MoviePilot runs rclone as a background transfer tool against operator-configured remotes rather than an exposed service, so the affected path is not reachable. Suppressed pending the next rclone refresh. Reassess when this exception expires.

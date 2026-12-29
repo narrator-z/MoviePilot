@@ -1441,7 +1441,7 @@ def _verify_local_resume(state: SimpleNamespace, user: TokenPayload, work: str, 
     monkeypatch.setattr(routes, "MediaServerChain", lambda: state.chain)
     app = FastAPI()
     app.include_router(routes.router, prefix="/api/v1/mediaserver")
-    for dependency in (routes.verify_token, routes.verify_resource_token, routes.verify_media_stream_token):
+    for dependency in (routes.verify_token, routes.verify_resource_cookie_token, routes.verify_media_stream_token):
         app.dependency_overrides[dependency] = lambda: user
     app.dependency_overrides[routes.get_optional_mediaserver_favorite_service] = lambda: None
     base = "http://testserver/api/v1/mediaserver/"
@@ -2128,7 +2128,7 @@ def test_storage_library_index_and_playback(stored_library: SimpleNamespace, mon
     monkeypatch.setattr(locallibrary, "MediaServerChain", lambda: state.chain)
     monkeypatch.setattr(routes, "MediaServerChain", lambda: state.chain)
     app.include_router(routes.router, prefix="/api/v1/mediaserver")
-    for dependency in (routes.verify_token, routes.verify_resource_token, routes.verify_media_stream_token):
+    for dependency in (routes.verify_token, routes.verify_resource_cookie_token, routes.verify_media_stream_token):
         app.dependency_overrides[dependency] = lambda: user
     app.dependency_overrides[routes.get_optional_mediaserver_favorite_service] = lambda: None
     with TestClient(app, base_url="http://testserver/api/v1/mediaserver/") as client:

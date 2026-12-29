@@ -36,7 +36,11 @@ from app.adapters.mediastream import _create_file_stream_ticket as _create_media
 from app.adapters.mediastream import (
     _create_storage_file_stream_ticket as _create_media_storage_file_stream_ticket,
 )
-from app.adapters.web.security.access import verify_media_stream_token, verify_resource_token, verify_token
+from app.adapters.web.security.access import (
+    verify_media_stream_token,
+    verify_resource_cookie_token,
+    verify_token,
+)
 from app.api.dependencies.auth import (
     get_current_active_superuser_async,
     get_user_service,
@@ -1571,7 +1575,7 @@ def stream_chapter_image(
     itemid: str,
     index: int,
     request: Request,
-    userinfo: _SchemaTokenPayload = Depends(verify_resource_token),
+    userinfo: _SchemaTokenPayload = Depends(verify_resource_cookie_token),
     server: Optional[str] = None,
 ) -> StreamingResponse:
     """
@@ -1583,7 +1587,7 @@ def stream_chapter_image(
     :param index: 章节图片索引，本地库用负数表示作品图片或分库封面
     :param request: 当前请求
     :param server: 可选媒体服务器配置名，精确绑定搜索结果来源
-    :param userinfo: 已验证的资源令牌
+    :param userinfo: 已验证的资源令牌（仅接受资源 Cookie，不接受 Bearer 回落）
     :return: 章节缩略图流式响应
     :raises HTTPException: 章节缩略图不存在时返回 404
     """

@@ -93,7 +93,8 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr("app.api.dependencies.locallibrary.MediaServerChain", lambda: chain)
     app = FastAPI()
     app.include_router(mediaserver.router, prefix="/api/v1/mediaserver")
-    for dependency in (mediaserver.verify_resource_token, mediaserver.verify_media_stream_token, mediaserver.verify_token):
+    for dependency in (mediaserver.verify_resource_cookie_token, mediaserver.verify_media_stream_token,
+                       mediaserver.verify_token):
         app.dependency_overrides[dependency] = lambda: user
     app.dependency_overrides[mediaserver.get_optional_mediaserver_favorite_service] = lambda: None
     with TestClient(app, base_url="http://testserver/api/v1/mediaserver/") as client:

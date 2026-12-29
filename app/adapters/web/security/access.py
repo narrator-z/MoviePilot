@@ -397,6 +397,25 @@ def verify_resource_token(
     )
 
 
+def verify_resource_cookie_token(
+    resource_token: Annotated[
+        str | None,
+        Security(resource_token_cookie),
+    ],
+) -> TokenPayload:
+    """
+    仅校验资源 Cookie，不回落到 Bearer。
+
+    章节缩略图等按资源令牌限定用途的新接口使用此依赖；fork 的全局 Bearer
+    回落只服务于历史资源接口，不能放宽这些接口的资源令牌用途约束。
+
+    :param resource_token: 从 Cookie 中获取的资源访问令牌
+    :return: 通过用途与当前账号校验的身份载荷
+    :raises HTTPException: 令牌缺失、无效或账号失权时为 401，身份服务未初始化时为 503
+    """
+    return _validate_token_identity(_decode_or_http_error(resource_token, "resource"))
+
+
 def verify_media_stream_token(
     request: Request,
     resource_token: Annotated[str | None, Security(resource_token_cookie)],

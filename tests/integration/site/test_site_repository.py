@@ -3,6 +3,7 @@
 """
 
 from datetime import datetime
+from unittest.mock import Mock
 
 import pytest
 
@@ -16,6 +17,7 @@ from app.application.site.contract import (
     SiteUserDataSnapshot,
 )
 from app.application.site.query import SiteQueryService
+from app.chain.site import SiteChain
 from app.db.adapters import site as site_adapter
 from app.db.adapters.site import SessionSiteRepository, TransactionalSiteRepository
 from app.db.models.site import Site
@@ -25,6 +27,7 @@ from app.db.models.siteuserdata import SiteUserData
 from app.db.oper.site import SiteOper
 from app.db.session import SessionFactory, async_session_scope
 from app.db.uow import SqlAlchemyAsyncUnitOfWork
+from app.schemas.site import SiteUserData as SiteUserDataSchema
 
 
 def _transactional_repository() -> TransactionalSiteRepository:
@@ -62,6 +65,23 @@ async def test_site_writes_refresh_image_domains(db, monkeypatch) -> None:
     domains = await cache.get(source)
     assert "https://new-image.example" not in domains
     assert "https://async-image.example" in domains
+
+
+@pytest.mark.parametrize("old_content", [None, "", "data:image/ico;base64,QUJD"])
+def test_missing_site_icon_ids_follow_cached_content(db, old_content) -> None:
+    """
+    未缓存及仅有旧地址的站点需要补抓，写入有效内容后退出补抓范围。
+    """
+    domain = "icon.example"
+    site = Site(name="图标站点", domain=domain, url="https://icon.example/")
+    db.add(site)
+    db.watermark(SiteIcon)
+    repository = _transactional_repository()
+    assert site.id in repository.get_missing_icon_site_ids()
+    db.add(SiteIcon(name=site.name, domain=domain, url="https://icon.example/favicon.ico", base64=old_content))
+    assert (site.id in repository.get_missing_icon_site_ids()) == (not old_content)
+    repository.update_icon(site.name, domain, "https://icon.example/static/favicon.png", "aWNvbg==")
+    assert site.id not in repository.get_missing_icon_site_ids()
 
 
 def test_transactional_repository_projects_frozen_site_snapshot(db) -> None:
@@ -173,6 +193,71 @@ def test_userdata_default_seeding_info_is_compatible_with_sync_query_dto(db) -> 
 
     userdata = next(item for item in result if item.domain == domain)
     assert userdata.seeding_info == []
+
+
+@pytest.mark.parametrize(
+    ("history", "refreshes"),
+    [
+        pytest.param([], [(5, 1), (5, 0)], id="first-seen"),
+        pytest.param([("09:00:00", 0, "")], [(5, 1), (5, 0)], id="from-zero"),
+        pytest.param([("09:00:00", 4, "")], [(5, 1), (5, 0)], id="increased"),
+        pytest.param([("09:00:00", 7, "")], [(5, 1), (5, 0)], id="decreased"),
+        pytest.param([("09:00:00", 5, "")], [(5, 0), (5, 0)], id="unchanged"),
+        pytest.param([("09:00:00", 5, "")], [(0, 0), (5, 1)], id="read-then-new"),
+        pytest.param([("09:00:00", 5, ""), ("15:00:00", 4, "")], [(5, 1)], id="same-day-rows"),
+        pytest.param([("09:00:00", 4, ""), ("15:00:00", 5, "解析失败")], [(5, 1)], id="failed-row"),
+    ],
+)
+def test_refresh_userdata_posts_count_only_unread_once(
+    db,
+    history: list[tuple[str, int, str]],
+    refreshes: list[tuple[int, int]],
+) -> None:
+    """
+    只有未读数量时，仅在首次出现或相对最近一次成功记录发生变化时通知。
+
+    历史记录放在更早日期，连续刷新同时覆盖跨天比较与当天记录更新。
+    """
+    db.watermark(SiteUserData)
+    domain = "unread-count.example"
+    for updated_time, message_unread, err_msg in history:
+        db.add(SiteUserData(
+            domain=domain, name="未读站点", updated_day="2000-01-01",
+            updated_time=updated_time, message_unread=message_unread, err_msg=err_msg,
+        ))
+    chain = object.__new__(SiteChain)
+    chain.site_repository = _transactional_repository()
+    chain.eventmanager = Mock()
+    site = {"id": 1, "name": "未读站点", "url": f"https://{domain}/"}
+
+    for current_unread, expected_posts in refreshes:
+        chain.post_message = Mock()
+        chain.run_module = Mock(return_value=SiteUserDataSchema(userid="1", message_unread=current_unread))
+
+        chain.refresh_userdata(site)
+
+        assert chain.post_message.call_count == expected_posts
+
+
+def test_refresh_userdata_keeps_posting_unread_contents(db) -> None:
+    """
+    带消息正文时不按数量判重，无来源标识的消息保持每次发送。
+    """
+    db.watermark(SiteUserData)
+    chain = object.__new__(SiteChain)
+    chain.site_repository = _transactional_repository()
+    chain.eventmanager = Mock()
+    chain.post_message = Mock()
+    chain.run_module = Mock(return_value=SiteUserDataSchema(
+        userid="1", message_unread=5,
+        message_unread_contents=[("标题", "2026-01-01 00:00:00", "正文")],
+    ))
+    site = {"id": 1, "name": "正文站点", "url": "https://unread-content.example/"}
+
+    chain.refresh_userdata(site)
+    chain.refresh_userdata(site)
+
+    assert chain.post_message.call_count == 2
 
 
 @pytest.mark.asyncio

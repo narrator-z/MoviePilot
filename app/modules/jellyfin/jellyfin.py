@@ -21,6 +21,7 @@ from app.modules._base.embybrowse import (
     emby_browse_names,
     emby_build_auth_headers,
     emby_chapter_image_url,
+    emby_delete_item,
     emby_filter_options,
     emby_item_detail,
     emby_prepare_playback_session,
@@ -134,18 +135,23 @@ class Jellyfin:
     _playhost: Optional[str] = None
     _sync_libraries: List[str] = []
     user: Optional[Union[str, int]] = None
+    # 扫描任务运行期间跳过的整库扫描，待任务空闲后补刷一次。
+    _pending_library_refresh = False
+    _pending_library_refresh_attempts = 0
+    _PENDING_LIBRARY_REFRESH_MAX_ATTEMPTS = 3
     # 删除后无法反查条目；缓存按服务器隔离，并限制容量和存活时间。
     _webhook_paths = MemoryBackend(maxsize=10000, ttl=30 * 24 * 60 * 60)
     _webhook_path_region = "jellyfin.webhook.paths"
 
     def __init__(self, host: Optional[str] = None, apikey: Optional[str] = None, play_host: Optional[str] = None,
-                 sync_libraries: Optional[list[str]] = None, **kwargs: object) -> None:
+                 username: Optional[str] = None, sync_libraries: Optional[list[str]] = None, **kwargs: object) -> None:
         """
         保存服务配置，并查询用户、服务器身份及必要的媒体库路径。
 
         :param host: 服务根地址，缺少时不初始化连接
         :param apikey: 服务 API 密钥，缺少时不初始化连接
         :param play_host: 外网访问地址，用于播放跳转和远程图片链接
+        :param username: 媒体服务器设置中指定的默认查询用户名；按绑定账号 -> 登录用户名 -> 指定用户名 -> 管理员依次回退
         :param sync_libraries: 允许同步的媒体库标识列表；空列表不限制，具体筛选由各查询接口处理
         :param kwargs: 兼容通用服务配置的额外参数，当前不读取
         """
@@ -159,6 +165,7 @@ class Jellyfin:
         if self._playhost:
             self._playhost = UrlUtils.standardize_base_url(self._playhost)
         self._apikey = apikey
+        self._username = username
         self.user = self.get_user(get_runtime_setting('SUPERUSER'))
         self.serverid = self.get_server_id()
         self._sync_libraries = sync_libraries or []
@@ -458,9 +465,10 @@ class Jellyfin:
         """
         选择用于查询可见媒体内容的用户。
 
-        管理员优先选择可访问全部媒体库的账号；否则选择显式可访问媒体库最多的管理员。
+        优先匹配指定用户名（登录用户），其次匹配媒体服务器配置用户名，最后回退管理员；
+        管理员优先选择可访问全部媒体库的账号，否则选择显式可访问媒体库最多的管理员。
 
-        :param user_name: 优先匹配的用户名；未匹配到时改选管理员
+        :param user_name: 优先匹配的用户名；未匹配到时回退配置用户名再回退管理员
         :return: 选中的用户标识；无可用用户或请求失败时返回 None
         """
         if not self._host or not self._apikey:
@@ -473,14 +481,18 @@ class Jellyfin:
             res = self._request().get_res(url, params)
             if res:
                 users = res.json()
-                # 先查询是否有与当前用户名称匹配的
-                if user_name:
+                configured_username = getattr(self, "_username", None)
+                candidate_usernames: list[str] = []
+                for candidate in (user_name, configured_username):
+                    if candidate and candidate not in candidate_usernames:
+                        candidate_usernames.append(candidate)
+                for candidate in candidate_usernames:
                     for user in users:
-                        if user.get("Name") == user_name:
+                        if user.get("Name") == candidate:
                             return _user_id(user.get("Id"))
-                if user_name:
+                if candidate_usernames:
                     logger.warning(
-                        f"未找到指定的 Jellyfin 用户账号 {user_name}，"
+                        f"未找到指定的 Jellyfin 用户账号 {' / '.join(candidate_usernames)}，"
                         "将回退选择可用的超级管理员账号！"
                     )
                 # 查询管理员，优先选择同时具备全库访问能力的账号，再回退到普通管理员。
@@ -1064,6 +1076,25 @@ class Jellyfin:
             username=username, remote_user_id=remote_user_id, server_type="jellyfin",
         )
 
+    def delete_item(
+        self,
+        item_id: str,
+        *,
+        user_token: Optional[str] = None,
+        username: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """
+        向 Jellyfin 请求删除指定媒体条目；传入绑定令牌时严格使用该令牌而不回退配置密钥。
+
+        :param item_id: 媒体条目标识
+        :param user_token: 可选当前用户绑定的访问令牌；为 None 时使用实例配置密钥
+        :param username: 可选关联用户名，保留签名一致
+        :return: 包含 `deleted` 与 `status_code` 的结果字典
+        """
+        _ = username
+        token = user_token if user_token is not None else (self._apikey or "")
+        return emby_delete_item(self._host or "", item_id, token=token, server_type="jellyfin")
+
     def report_progress(
         self,
         item_id: str,
@@ -1457,6 +1488,28 @@ class Jellyfin:
             return False
         return None
 
+    def __get_library_scan_state(self) -> str:
+        """
+        读取 Jellyfin 扫描媒体库计划任务的状态。
+
+        :return: 任务状态小写字符串（如 running、cancelling）；无法确认时返回空字符串
+        """
+        if not self._host or not self._apikey:
+            return ""
+        try:
+            res = self._request().get_res(
+                f"{self._host}ScheduledTasks",
+                {"api_key": self._apikey},
+            )
+            if not res:
+                return ""
+            for task in res.json() or []:
+                if isinstance(task, dict) and task.get("Key") == "RefreshLibrary":
+                    return str(task.get("State") or "").lower()
+        except Exception as e:
+            logger.debug(f"读取Jellyfin计划任务状态出错：{str(e)}")
+        return ""
+
     def refresh_library_by_items(self, items: List[_SchemaRefreshMediaItem]) -> Optional[bool]:
         """
         按媒体身份和目标路径定位 Jellyfin 条目，并逐个触发完整元数据刷新。
@@ -1464,7 +1517,8 @@ class Jellyfin:
         条目级刷新使用 ``MetadataRefreshMode=FullRefresh``；默认 ``ReplaceAllMetadata=true``
         让本地 NFO 覆盖已有标题与简介，检测到本地 NFO 元数据保存器启用时降级为不替换，
         避免刷新跳过本地 NFO Provider 并反写 NFO。始终 ``ReplaceAllImages=false`` 保护已生成图片。
-        无法定位到具体条目时退回整库扫描，不对整库执行替换元数据。
+        无法定位到具体条目时退回整库扫描，不对整库执行替换元数据；扫描任务运行期间跳过整库扫描，
+        任务空闲后在下一次刷新时补刷一次。
 
         :param items: 包含媒体类型、标题、年份及目标路径的刷新请求列表
         :return: 输入为空时返回 False；有任一刷新失败时返回 False，全部成功或无需刷新时返回 True
@@ -1472,6 +1526,7 @@ class Jellyfin:
         if not items:
             return False
         logger.info("开始刷新Jellyfin媒体库条目...")
+        success = True
         nfo_saver = self.__jellyfin_nfo_saver_state()
         if nfo_saver is None:
             replace_metadata = False
@@ -1492,15 +1547,44 @@ class Jellyfin:
                         item_ids.append(item_id)
             else:
                 fallback_root = True
-        success = True
         for item_id in item_ids:
             refreshed = self.__refresh_jellyfin_item(item_id, replace_metadata=replace_metadata)
             success = bool(refreshed) and success
-        if fallback_root:
-            logger.warning("存在无法定位到 Jellyfin 条目的刷新请求，退回整库扫描")
-            success = bool(self.refresh_root_library()) and success
+        if fallback_root or self._pending_library_refresh:
+            scan_state = self.__get_library_scan_state()
+            if scan_state in ("running", "cancelling"):
+                if fallback_root:
+                    self._pending_library_refresh = True
+                    logger.info(f"Jellyfin 整库扫描跳过（扫描任务 {scan_state}，存在无法定位到条目的刷新请求）")
+                else:
+                    logger.info(f"Jellyfin 整库扫描跳过（扫描任务 {scan_state}，待补刷延后）")
+            else:
+                if fallback_root:
+                    logger.warning("存在无法定位到 Jellyfin 条目的刷新请求，退回整库扫描")
+                else:
+                    logger.info("Jellyfin 整库扫描补刷（扫描任务空闲）")
+                if self.refresh_root_library():
+                    self._pending_library_refresh = False
+                    self._pending_library_refresh_attempts = 0
+                else:
+                    success = False
+                    self.__record_pending_library_refresh_failure()
         logger.info("Jellyfin媒体库条目刷新完成")
         return success
+
+    def __record_pending_library_refresh_failure(self) -> None:
+        """
+        记录补刷整库扫描失败次数，超过上限后放弃待补刷标记，避免无限重试。
+        """
+        self._pending_library_refresh_attempts += 1
+        if self._pending_library_refresh_attempts >= self._PENDING_LIBRARY_REFRESH_MAX_ATTEMPTS:
+            logger.error(
+                f"Jellyfin 整库扫描补刷放弃（连续失败 {self._pending_library_refresh_attempts} 次）"
+            )
+            self._pending_library_refresh = False
+            self._pending_library_refresh_attempts = 0
+            return
+        self._pending_library_refresh = True
 
     def __refresh_jellyfin_item(self, item_id: str, *, replace_metadata: bool = True) -> bool:
         """

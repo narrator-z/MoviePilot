@@ -97,9 +97,12 @@ def _cgroup_memory_limit_bytes() -> Optional[int]:
             continue
         if 0 < limit < 1 << 60:
             return limit
+    sysconf = getattr(os, "sysconf", None)
+    if sysconf is None:
+        return None
     try:
-        page_size = int(os.sysconf("SC_PAGE_SIZE"))
-        page_count = int(os.sysconf("SC_PHYS_PAGES"))
+        page_size = int(sysconf("SC_PAGE_SIZE"))
+        page_count = int(sysconf("SC_PHYS_PAGES"))
     except (OSError, ValueError, TypeError):
         return None
     physical_memory = page_size * page_count
@@ -655,7 +658,7 @@ class ConfigModel(BaseModel):
     SUBSCRIBE_STATISTIC_SHARE: bool = Field(default=False, description='订阅数据共享（fork：默认关闭数据上报）')
     SUBSCRIBE_SEARCH: bool = Field(default=False, description='订阅搜索开关')
     SUBSCRIBE_SEARCH_INTERVAL: int = Field(default=24, description='订阅搜索时间间隔（小时）')
-    LOCAL_EXISTS_SEARCH: bool = Field(default=True, description='检查本地媒体库是否存在资源开关')
+    LOCAL_EXISTS_SEARCH: bool = Field(default=True, description='未指定媒体服务器时按整理目录和命名模板检查文件，不影响已配置的本地媒体库查重')
 
     # 站点配置
     SITEDATA_REFRESH_INTERVAL: int = Field(default=6, description='站点数据刷新间隔（小时）')
@@ -961,6 +964,10 @@ class ConfigModel(BaseModel):
     SCHEDULER_JOB_TIMEOUT: int = Field(default=3600, ge=0, description='协程调度任务默认执行超时秒数，0为不限制；不强行终止同步线程')
     AI_AGENT_GLOBAL: bool = Field(default=False, description='合局AI智能体')
     AI_AGENT_HIDE_ENTRY: bool = Field(default=False, description='是否隐藏前端全局智能体入口')
+    APP_AGENT_ENABLE: bool = Field(
+        default=True,
+        description='APP 是否开启智能助手入口及相关设置；关闭后三端客户端隐藏智能助手入口与设置项',
+    )
     AI_AGENT_PET: str = Field(default="", description='默认助手形象，格式为 插件ID:形象key，留空使用内置机器人；用户个人选择优先')
     AI_AGENT_OUTPUT_LANGUAGE: str = Field(default="zh-CN", description='内置智能助手输出语言，默认使用简体中文')
     LLM_PROVIDER: str = Field(default="deepseek", description='LLM提供商（支持内置主流厂商及通用 OpenAI / Anthropic 兼容入口）')

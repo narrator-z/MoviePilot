@@ -1481,8 +1481,8 @@
     ]
   },
   "event_facts": {
-    "consumer_event_reference_count": 19,
-    "consumer_registration_count": 20,
+    "consumer_event_reference_count": 21,
+    "consumer_registration_count": 22,
     "consumers": [
       {
         "caller": "app.chain.download.facade",
@@ -1496,6 +1496,36 @@
         "method": "register",
         "priority": "<default>",
         "qualname": "DownloadChain",
+        "receiver_kind": "canonical_singleton",
+        "registration_kind": "decorator"
+      },
+      {
+        "caller": "app.chain.mediaserver",
+        "dynamic": false,
+        "events": [
+          "EventType.AudioTransferComplete"
+        ],
+        "fingerprint": "6a8456ccf5466baf1b38b5a69689b736fcf997176af0a88f6c24778c4ce0ab02",
+        "handler": "MediaServerChain.refresh_after_audio_transfer",
+        "invalid": false,
+        "method": "register",
+        "priority": "<default>",
+        "qualname": "MediaServerChain",
+        "receiver_kind": "canonical_singleton",
+        "registration_kind": "decorator"
+      },
+      {
+        "caller": "app.chain.mediaserver",
+        "dynamic": false,
+        "events": [
+          "EventType.TransferComplete"
+        ],
+        "fingerprint": "ba45087277b44ebea3023782cb81f0637836cee5c6c37fdca2bfd8f49cc6802f",
+        "handler": "MediaServerChain.refresh_after_transfer",
+        "invalid": false,
+        "method": "register",
+        "priority": "<default>",
+        "qualname": "MediaServerChain",
         "receiver_kind": "canonical_singleton",
         "registration_kind": "decorator"
       },
@@ -1785,7 +1815,7 @@
     ],
     "dynamic_consumer_count": 1,
     "dynamic_producer_count": 2,
-    "event_count": 55,
+    "event_count": 61,
     "event_index": {
       "ChainEventType.AgentLLMProvider": {
         "consumer_fingerprints": [],
@@ -1806,6 +1836,12 @@
         "consumer_fingerprints": [],
         "producer_fingerprints": [
           "4a9984bafd42b3bd2546188da3b9a6aff5a77bdfcc64b98ac7f8d99e4a13c18d"
+        ]
+      },
+      "ChainEventType.ChannelAuthorizationIntercept": {
+        "consumer_fingerprints": [],
+        "producer_fingerprints": [
+          "e90ebc0e6450fc5f675babb90aae66b775652c0cf9bd7a150c8381cc9b40cd51"
         ]
       },
       "ChainEventType.CommandRegister": {
@@ -1860,6 +1896,13 @@
         "producer_fingerprints": [
           "758ddce07a26d251ed0e5b9cb35586144b58231425a2b88eab438e969fb7f1da",
           "b6b1dd221d412c29e6e3a073c584bc83e86b18a5ad85124ef81ce9a66730d970"
+        ]
+      },
+      "ChainEventType.NotificationIntercept": {
+        "consumer_fingerprints": [],
+        "producer_fingerprints": [
+          "4e7bbfd5f756669dfa57ff3f814d79659b4d7e758ada847d5e88a0a4cf35e45c",
+          "5cb7e4fff3b7a1bdcd27a87679be0b74b27cf918b34730a2da419eb6c6dd27de"
         ]
       },
       "ChainEventType.PluginDataReset": {
@@ -1949,7 +1992,9 @@
         ]
       },
       "EventType.AudioTransferComplete": {
-        "consumer_fingerprints": [],
+        "consumer_fingerprints": [
+          "6a8456ccf5466baf1b38b5a69689b736fcf997176af0a88f6c24778c4ce0ab02"
+        ],
         "producer_fingerprints": [
           "93c221b3f8700f899d9613ba205f36d521c76ed5681048c0a754bcb73e6749bf"
         ]
@@ -1958,6 +2003,18 @@
         "consumer_fingerprints": [],
         "producer_fingerprints": [
           "174dd87157d87d94e5656f4251b33005914e52e2c5fa1b53342188a4641b3225"
+        ]
+      },
+      "EventType.ChannelAuthorizationChanged": {
+        "consumer_fingerprints": [],
+        "producer_fingerprints": [
+          "7a16aca00696555e12d79a992afd5a87005a1662281bd95b43484aec181a43b1"
+        ]
+      },
+      "EventType.ChannelAuthorizationRequested": {
+        "consumer_fingerprints": [],
+        "producer_fingerprints": [
+          "7a16aca00696555e12d79a992afd5a87005a1662281bd95b43484aec181a43b1"
         ]
       },
       "EventType.CommandExcute": {
@@ -2003,7 +2060,9 @@
       },
       "EventType.HistoryDeleted": {
         "consumer_fingerprints": [],
-        "producer_fingerprints": []
+        "producer_fingerprints": [
+          "a6e7a1584ac030fce120b47b2b4b80ca558c258a39176674c81d114d66aa26aa"
+        ]
       },
       "EventType.MessageAction": {
         "consumer_fingerprints": [],
@@ -2039,6 +2098,18 @@
           "0f6fde13b1b74677cb30a3826e84e7cfe841f05248068e75cdc85a3aeafc49c8",
           "37aafa1d83650bb1d5231cbdd143b3e625aa74ee600de65abec43ef6a8485bd6",
           "42f78d867c3555fe7ce92874c84226a6cd420535cb8addaf7d9f6c97d8b58a1d"
+        ]
+      },
+      "EventType.NotificationPrepared": {
+        "consumer_fingerprints": [],
+        "producer_fingerprints": [
+          "dc46ca3a27a46cba3388253f957f8483e3f9e55b1e7de4cdd32c6d5812f3321e"
+        ]
+      },
+      "EventType.NotificationSent": {
+        "consumer_fingerprints": [],
+        "producer_fingerprints": [
+          "dc46ca3a27a46cba3388253f957f8483e3f9e55b1e7de4cdd32c6d5812f3321e"
         ]
       },
       "EventType.PluginAction": {
@@ -2135,6 +2206,7 @@
       },
       "EventType.TransferComplete": {
         "consumer_fingerprints": [
+          "ba45087277b44ebea3023782cb81f0637836cee5c6c37fdca2bfd8f49cc6802f",
           "ff208671796f8e35b6d88733b5038a1799f33f67db8e62e9f61189d4e91a4d8e"
         ],
         "producer_fingerprints": [
@@ -2156,6 +2228,7 @@
       "EventType.WebhookMessage": {
         "consumer_fingerprints": [],
         "producer_fingerprints": [
+          "a4a028fb98930a0657cdae4908f90be99f4987a883fd5f789c0099a3923662ca",
           "b53d42b7fde526a86269d381e07fac1f5154ebc7c249e1bf0469131192366051"
         ]
       },
@@ -2168,11 +2241,11 @@
         ]
       }
     },
-    "fact_count": 99,
+    "fact_count": 108,
     "invalid_consumer_count": 0,
     "invalid_producer_count": 0,
-    "producer_call_count": 79,
-    "producer_event_reference_count": 79,
+    "producer_call_count": 86,
+    "producer_event_reference_count": 88,
     "producers": [
       {
         "caller": "app.agent.orchestrator",
@@ -2208,6 +2281,18 @@
         "invalid": false,
         "method": "send_event",
         "qualname": "get_transfer_history_mutation_command.publish_download_file_deleted",
+        "receiver_kind": "canonical_singleton"
+      },
+      {
+        "caller": "app.api.dependencies.history",
+        "dynamic": false,
+        "events": [
+          "EventType.HistoryDeleted"
+        ],
+        "fingerprint": "a6e7a1584ac030fce120b47b2b4b80ca558c258a39176674c81d114d66aa26aa",
+        "invalid": false,
+        "method": "send_event",
+        "qualname": "get_transfer_history_mutation_command.publish_history_deleted",
         "receiver_kind": "canonical_singleton"
       },
       {
@@ -2331,6 +2416,31 @@
         "receiver_kind": "injected_event_publisher"
       },
       {
+        "caller": "app.application.security.authorization",
+        "dynamic": false,
+        "events": [
+          "ChainEventType.ChannelAuthorizationIntercept"
+        ],
+        "fingerprint": "e90ebc0e6450fc5f675babb90aae66b775652c0cf9bd7a150c8381cc9b40cd51",
+        "invalid": false,
+        "method": "send_event",
+        "qualname": "ChannelAuthorizationService._authorization_intercept",
+        "receiver_kind": "injected_event_manager"
+      },
+      {
+        "caller": "app.application.security.authorization",
+        "dynamic": false,
+        "events": [
+          "EventType.ChannelAuthorizationChanged",
+          "EventType.ChannelAuthorizationRequested"
+        ],
+        "fingerprint": "7a16aca00696555e12d79a992afd5a87005a1662281bd95b43484aec181a43b1",
+        "invalid": false,
+        "method": "send_event",
+        "qualname": "ChannelAuthorizationService._publish_authorization_event",
+        "receiver_kind": "injected_event_manager"
+      },
+      {
         "caller": "app.chain._messaging",
         "dynamic": false,
         "events": [
@@ -2340,6 +2450,18 @@
         "invalid": false,
         "method": "async_send_event",
         "qualname": "NotificationMixin._async_dispatch_notification_steps",
+        "receiver_kind": "injected_event_manager"
+      },
+      {
+        "caller": "app.chain._messaging",
+        "dynamic": false,
+        "events": [
+          "ChainEventType.NotificationIntercept"
+        ],
+        "fingerprint": "4e7bbfd5f756669dfa57ff3f814d79659b4d7e758ada847d5e88a0a4cf35e45c",
+        "invalid": false,
+        "method": "async_send_event",
+        "qualname": "NotificationMixin._async_intercept_notification",
         "receiver_kind": "injected_event_manager"
       },
       {
@@ -2358,12 +2480,37 @@
         "caller": "app.chain._messaging",
         "dynamic": false,
         "events": [
+          "ChainEventType.NotificationIntercept"
+        ],
+        "fingerprint": "5cb7e4fff3b7a1bdcd27a87679be0b74b27cf918b34730a2da419eb6c6dd27de",
+        "invalid": false,
+        "method": "send_event",
+        "qualname": "NotificationMixin._intercept_notification",
+        "receiver_kind": "injected_event_manager"
+      },
+      {
+        "caller": "app.chain._messaging",
+        "dynamic": false,
+        "events": [
           "EventType.NoticeMessage"
         ],
         "fingerprint": "37aafa1d83650bb1d5231cbdd143b3e625aa74ee600de65abec43ef6a8485bd6",
         "invalid": false,
         "method": "send_event",
         "qualname": "NotificationMixin._prepare_notification_steps.prepare",
+        "receiver_kind": "injected_event_manager"
+      },
+      {
+        "caller": "app.chain._messaging",
+        "dynamic": false,
+        "events": [
+          "EventType.NotificationPrepared",
+          "EventType.NotificationSent"
+        ],
+        "fingerprint": "dc46ca3a27a46cba3388253f957f8483e3f9e55b1e7de4cdd32c6d5812f3321e",
+        "invalid": false,
+        "method": "send_event",
+        "qualname": "NotificationMixin._publish_notification_event",
         "receiver_kind": "injected_event_manager"
       },
       {
@@ -2558,6 +2705,18 @@
         "invalid": false,
         "method": "send_event",
         "qualname": "MediaProjectionOwner._dispatch_projection_event",
+        "receiver_kind": "injected_event_manager"
+      },
+      {
+        "caller": "app.chain.mediaserver",
+        "dynamic": false,
+        "events": [
+          "EventType.WebhookMessage"
+        ],
+        "fingerprint": "a4a028fb98930a0657cdae4908f90be99f4987a883fd5f789c0099a3923662ca",
+        "invalid": false,
+        "method": "send_event",
+        "qualname": "MediaServerChain.notify_local_playback",
         "receiver_kind": "injected_event_manager"
       },
       {
@@ -3121,8 +3280,8 @@
         "receiver_kind": "canonical_singleton"
       }
     ],
-    "static_consumer_count": 19,
-    "static_producer_call_count": 77
+    "static_consumer_count": 21,
+    "static_producer_call_count": 84
   },
   "event_specs": {
     "ChainEventType.AgentLLMProvider": {
@@ -3174,6 +3333,24 @@
         "password",
         "token",
         "mfa_code"
+      ],
+      "validation_mode": "diagnostic",
+      "visibility": "plugin_public"
+    },
+    "ChainEventType.ChannelAuthorizationIntercept": {
+      "delivery": "ephemeral",
+      "error_behavior": "stop_chain",
+      "input_contract": "ChannelAuthorizationInterceptEventData",
+      "legacy_reason": null,
+      "mode": "chain",
+      "ordering": "priority_serial",
+      "output_contract": null,
+      "payload_contract": "ChannelAuthorizationInterceptEventData",
+      "payload_mode": "runtime",
+      "schema_version": 1,
+      "sensitive_fields": [
+        "sender_id",
+        "reason"
       ],
       "validation_mode": "diagnostic",
       "visibility": "plugin_public"
@@ -3295,6 +3472,29 @@
       "payload_mode": "runtime",
       "schema_version": 1,
       "sensitive_fields": [],
+      "validation_mode": "diagnostic",
+      "visibility": "plugin_public"
+    },
+    "ChainEventType.NotificationIntercept": {
+      "delivery": "ephemeral",
+      "error_behavior": "stop_chain",
+      "input_contract": "NotificationInterceptEventData",
+      "legacy_reason": null,
+      "mode": "chain",
+      "ordering": "priority_serial",
+      "output_contract": null,
+      "payload_contract": "NotificationInterceptEventData",
+      "payload_mode": "runtime",
+      "schema_version": 1,
+      "sensitive_fields": [
+        "title",
+        "text",
+        "image",
+        "poster",
+        "link",
+        "userid",
+        "reason"
+      ],
       "validation_mode": "diagnostic",
       "visibility": "plugin_public"
     },
@@ -3538,6 +3738,44 @@
       "validation_mode": "diagnostic",
       "visibility": "plugin_public"
     },
+    "EventType.ChannelAuthorizationChanged": {
+      "delivery": "ephemeral",
+      "error_behavior": "notify",
+      "input_contract": "ChannelAuthorizationEventData",
+      "legacy_reason": null,
+      "mode": "broadcast",
+      "ordering": "priority_queue",
+      "output_contract": null,
+      "payload_contract": "ChannelAuthorizationEventData",
+      "payload_mode": "runtime",
+      "schema_version": 1,
+      "sensitive_fields": [
+        "sender_id",
+        "display_name",
+        "reviewer_id"
+      ],
+      "validation_mode": "diagnostic",
+      "visibility": "plugin_public"
+    },
+    "EventType.ChannelAuthorizationRequested": {
+      "delivery": "ephemeral",
+      "error_behavior": "notify",
+      "input_contract": "ChannelAuthorizationEventData",
+      "legacy_reason": null,
+      "mode": "broadcast",
+      "ordering": "priority_queue",
+      "output_contract": null,
+      "payload_contract": "ChannelAuthorizationEventData",
+      "payload_mode": "runtime",
+      "schema_version": 1,
+      "sensitive_fields": [
+        "sender_id",
+        "display_name",
+        "reviewer_id"
+      ],
+      "validation_mode": "diagnostic",
+      "visibility": "plugin_public"
+    },
     "EventType.CommandExcute": {
       "delivery": "ephemeral",
       "error_behavior": "notify",
@@ -3685,6 +3923,50 @@
       "payload_mode": "runtime",
       "schema_version": 1,
       "sensitive_fields": [],
+      "validation_mode": "diagnostic",
+      "visibility": "plugin_public"
+    },
+    "EventType.NotificationPrepared": {
+      "delivery": "ephemeral",
+      "error_behavior": "notify",
+      "input_contract": "NotificationEventData",
+      "legacy_reason": null,
+      "mode": "broadcast",
+      "ordering": "priority_queue",
+      "output_contract": null,
+      "payload_contract": "NotificationEventData",
+      "payload_mode": "runtime",
+      "schema_version": 1,
+      "sensitive_fields": [
+        "title",
+        "text",
+        "image",
+        "poster",
+        "link",
+        "userid"
+      ],
+      "validation_mode": "diagnostic",
+      "visibility": "plugin_public"
+    },
+    "EventType.NotificationSent": {
+      "delivery": "ephemeral",
+      "error_behavior": "notify",
+      "input_contract": "NotificationEventData",
+      "legacy_reason": null,
+      "mode": "broadcast",
+      "ordering": "priority_queue",
+      "output_contract": null,
+      "payload_contract": "NotificationEventData",
+      "payload_mode": "runtime",
+      "schema_version": 1,
+      "sensitive_fields": [
+        "title",
+        "text",
+        "image",
+        "poster",
+        "link",
+        "userid"
+      ],
       "validation_mode": "diagnostic",
       "visibility": "plugin_public"
     },
@@ -6713,6 +6995,25 @@
       "timeout_policy": "caller_budget",
       "version": 1
     },
+    "list_files_strict": {
+      "aggregation": "first_non_empty",
+      "error_policy": "isolate_provider",
+      "execution": "sync_or_async",
+      "family": "storage",
+      "input_contract": "StorageListRequest",
+      "optional_parameters": [],
+      "plugin_short_circuit": true,
+      "public_to_plugins": true,
+      "required_parameters": [
+        "fileitem"
+      ],
+      "result_contract": "FileItemQueryResult | None",
+      "result_shape": "model",
+      "supports_async": true,
+      "supports_sync": true,
+      "timeout_policy": "caller_budget",
+      "version": 1
+    },
     "list_torrents": {
       "aggregation": "ordered_list_merge",
       "error_policy": "isolate_provider",
@@ -6995,6 +7296,29 @@
       "timeout_policy": "caller_budget",
       "version": 1
     },
+    "mediaserver_delete_item": {
+      "aggregation": "first_non_empty",
+      "error_policy": "isolate_provider",
+      "execution": "sync_or_async",
+      "family": "media-server",
+      "input_contract": "MediaServerDeleteRequest",
+      "optional_parameters": [
+        "user_token",
+        "username"
+      ],
+      "plugin_short_circuit": true,
+      "public_to_plugins": false,
+      "required_parameters": [
+        "item_id",
+        "server"
+      ],
+      "result_contract": "dict[str, Any] | None",
+      "result_shape": "any",
+      "supports_async": true,
+      "supports_sync": true,
+      "timeout_policy": "caller_budget",
+      "version": 1
+    },
     "mediaserver_filter_options": {
       "aggregation": "first_non_empty",
       "error_policy": "isolate_provider",
@@ -7136,6 +7460,7 @@
       "family": "media-server",
       "input_contract": "MediaServerRecentRequest",
       "optional_parameters": [
+        "offset",
         "query",
         "remote_user_id",
         "user_token"
@@ -7198,6 +7523,29 @@
       ],
       "result_contract": "list[MediaServerLibrary]",
       "result_shape": "list",
+      "supports_async": true,
+      "supports_sync": true,
+      "timeout_policy": "caller_budget",
+      "version": 1
+    },
+    "mediaserver_member_source": {
+      "aggregation": "first_non_empty",
+      "error_policy": "isolate_provider",
+      "execution": "sync_or_async",
+      "family": "media-server",
+      "input_contract": "TokenPayload",
+      "optional_parameters": [
+        "children",
+        "legacy_item",
+        "server"
+      ],
+      "plugin_short_circuit": true,
+      "public_to_plugins": false,
+      "required_parameters": [
+        "user"
+      ],
+      "result_contract": "tuple[bool, LocalLibrary | None]",
+      "result_shape": "any",
       "supports_async": true,
       "supports_sync": true,
       "timeout_policy": "caller_budget",
@@ -7316,6 +7664,7 @@
         "play_session_id",
         "playback_time_ms",
         "scrobbled",
+        "seq",
         "started_reported",
         "state",
         "subtitle_stream_index",
@@ -7520,6 +7869,29 @@
         "server"
       ],
       "result_contract": "list[MediaServerPlayItem]",
+      "result_shape": "any",
+      "supports_async": true,
+      "supports_sync": true,
+      "timeout_policy": "caller_budget",
+      "version": 1
+    },
+    "mediaserver_user_library": {
+      "aggregation": "first_non_empty",
+      "error_policy": "isolate_provider",
+      "execution": "sync_or_async",
+      "family": "media-server",
+      "input_contract": "TokenPayload",
+      "optional_parameters": [
+        "history",
+        "item_id",
+        "page_reader"
+      ],
+      "plugin_short_circuit": true,
+      "public_to_plugins": false,
+      "required_parameters": [
+        "user"
+      ],
+      "result_contract": "LocalLibrary",
       "result_shape": "any",
       "supports_async": true,
       "supports_sync": true,
@@ -9277,7 +9649,7 @@
     }
   },
   "run_module": {
-    "call_count": 273,
+    "call_count": 274,
     "dynamic_call_count": 1,
     "dynamic_calls": [
       {
@@ -9286,7 +9658,7 @@
         "mode": "sync"
       }
     ],
-    "method_count": 229,
+    "method_count": 230,
     "methods": {
       "anilist_credits": [
         {
@@ -10266,6 +10638,13 @@
         }
       ],
       "mediaserver_chapter_image_url": [
+        {
+          "caller": "app.chain.mediaserver",
+          "count": 1,
+          "mode": "sync"
+        }
+      ],
+      "mediaserver_delete_item": [
         {
           "caller": "app.chain.mediaserver",
           "count": 1,
@@ -11397,6 +11776,16 @@
     "app.sdk.events": [
       {
         "kind": "import",
+        "name": "ChannelAuthorizationEventData",
+        "target": "app.schemas.event.ChannelAuthorizationEventData"
+      },
+      {
+        "kind": "import",
+        "name": "ChannelAuthorizationInterceptEventData",
+        "target": "app.schemas.event.ChannelAuthorizationInterceptEventData"
+      },
+      {
+        "kind": "import",
         "name": "ContextSnapshot",
         "target": "app.schemas.event.ContextSnapshot"
       },
@@ -11444,6 +11833,16 @@
         "kind": "import",
         "name": "MusicIdentityResolveEventData",
         "target": "app.schemas.event.MusicIdentityResolveEventData"
+      },
+      {
+        "kind": "import",
+        "name": "NotificationEventData",
+        "target": "app.schemas.event.NotificationEventData"
+      },
+      {
+        "kind": "import",
+        "name": "NotificationInterceptEventData",
+        "target": "app.schemas.event.NotificationInterceptEventData"
       },
       {
         "kind": "import",

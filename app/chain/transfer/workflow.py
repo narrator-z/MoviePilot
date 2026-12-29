@@ -20,7 +20,7 @@ from app.application.history.retry import (
     is_skip_action,
 )
 from app.application.storage import StorageSnapshot
-from app.application.transfer.history import history_file_fingerprint
+from app.application.transfer.history import history_file_fingerprint, without_refused_target
 from app.application.transfer.workflow import (
     TransferAdmission,
     TransferAdmissionConflictError,
@@ -43,6 +43,7 @@ from app.schemas.media import resolve_media_identity
 from app.schemas.system import TransferDirectoryConf
 from app.schemas.transfer import DownloaderTorrent, EpisodeFormat, TransferInfo
 from app.schemas.types import (
+    MUSIC_ENTITY_RECORDING,
     MediaSource,
     MediaType,
     ProgressKey,
@@ -1032,6 +1033,12 @@ class TransferWorkflowOwner(_TransferOwnerBase):
             batch_mtype == MediaType.MUSIC
             and sum(self._is_audio_file(item) for item, _ in file_items) > 1
         )
+        manual_recording = (
+            bool(manual and media_source and media_id)
+            and not multi_track_music_batch
+            and isinstance(mediainfo, MusicInfo)
+            and mediainfo.music_type == MUSIC_ENTITY_RECORDING
+        )
         music_batch_context = self._prepare_music_batch_context(file_items, batch_mtype)
         # 监控逐文件调用没有完整批次边界，完成后仍需静默窗口等待同组后续文件。
         with job_lock:
@@ -1089,8 +1096,9 @@ class TransferWorkflowOwner(_TransferOwnerBase):
                                         err_msgs.append(message)
                                     # 普通失败重试仍由唯一 持久任务调度器继续原计划。
                                     continue
+                            # 未确认重新整理时，拒绝覆盖所指向的已有文件不属于失败任务，不能随历史一起删除。
                             state, message = self._delete_manual_transfer_history(
-                                history=transferd,
+                                history=transferd if reorganize else without_refused_target(transferd),
                                 transfer_history_oper=transfer_history_oper,
                                 storage_snapshot=storage_snapshot,
                             )
@@ -1183,6 +1191,7 @@ class TransferWorkflowOwner(_TransferOwnerBase):
                     multi_track_batch=multi_track_music_batch,
                     release_regions=music_release_regions,
                     release_scripts=music_release_scripts,
+                    manual_recording=manual_recording,
                 )
                 if not manual and task_mediainfo and self._is_movie_year_conflict(file_meta, task_mediainfo):
                     task_mediainfo = None

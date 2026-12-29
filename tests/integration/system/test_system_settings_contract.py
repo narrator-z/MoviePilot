@@ -374,6 +374,90 @@ async def test_app_resource_search_enable_default_and_user_global_exposure(
 
     for enabled in (True, False):
         monkeypatch.setattr(settings, "APP_RESOURCE_SEARCH_ENABLE", enabled)
-        response = await get_user_global_setting(_=MagicMock(), runtime=runtime)
+        response = await get_user_global_setting(current_user=MagicMock(is_superuser=True), runtime=runtime)
         assert response.success is True
         assert response.data["APP_RESOURCE_SEARCH_ENABLE"] is enabled
+
+
+class _AgentRuntimeSettings:
+    """
+    只暴露助手相关字段的运行设置替身。
+    """
+
+    def snapshot(self, include):
+        data = {key: False for key in include}
+        data.update(
+            AI_AGENT_ENABLE=True,
+            AI_RECOMMEND_ENABLED=True,
+            LLM_SUPPORT_AUDIO_INPUT=True,
+            LLM_SUPPORT_AUDIO_OUTPUT=True,
+        )
+        return data
+
+    def get(self, key, default=None):
+        if key == "AI_AGENT_ENABLE":
+            return True
+        return default
+
+
+@pytest.mark.asyncio
+async def test_agent_permission_gates_user_global_agent_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    无权限网页用户拿不到助手，超管、独立的智能助手用户和渠道 agent_chat 成员可用。
+    """
+    from types import SimpleNamespace
+
+    from app.api.endpoints.system import get_user_global_setting
+
+    runtime = MagicMock()
+    runtime.system.user_global = AsyncMock(return_value={})
+    monkeypatch.setattr(
+        "app.api.endpoints.system.get_runtime_settings", lambda: _AgentRuntimeSettings()
+    )
+    response = await get_user_global_setting(
+        current_user=SimpleNamespace(is_superuser=False, is_active=True), runtime=runtime
+    )
+    assert response.data["AI_AGENT_ENABLE"] is False
+    assert response.data["AI_RECOMMEND_ENABLED"] is False
+    assert response.data["LLM_SUPPORT_AUDIO_INPUT"] is False
+    manage_only = SimpleNamespace(
+        is_superuser=False, is_active=True, permissions={"manage": True, "features": {"manage.agent": True}}
+    )
+    response = await get_user_global_setting(current_user=manage_only, runtime=runtime)
+    assert response.data["AI_AGENT_ENABLE"] is False
+
+    for current_user in (
+        SimpleNamespace(is_superuser=True, is_active=True),
+        SimpleNamespace(
+            is_superuser=False, is_active=True, authorization_id="member-1", permissions={"agent_chat": True}
+        ),
+        SimpleNamespace(is_superuser=False, is_active=True, permissions={"agent": True}),
+    ):
+        response = await get_user_global_setting(current_user=current_user, runtime=runtime)
+        assert response.data["AI_AGENT_ENABLE"] is True
+        assert response.data["AI_RECOMMEND_ENABLED"] is True
+
+
+@pytest.mark.asyncio
+async def test_app_agent_enable_setting_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    APP 智能助手开关默认开启、立即生效，并通过 `/system/global/user` 下发给三端客户端。
+    """
+    from app.api.endpoints.system import get_user_global_setting
+    from app.runtime.config import settings
+
+    assert Settings.model_fields["APP_AGENT_ENABLE"].default is True
+    spec = CORE_SETTING_SPECS["APP_AGENT_ENABLE"]
+    assert spec.group == "ai_agent"
+    assert spec.apply_mode == "immediate"
+
+    runtime = MagicMock()
+    runtime.system.user_global = AsyncMock(return_value={})
+
+    for enabled in (True, False):
+        monkeypatch.setattr(settings, "APP_AGENT_ENABLE", enabled)
+        response = await get_user_global_setting(current_user=MagicMock(is_superuser=True), runtime=runtime)
+        assert response.success is True
+        assert response.data["APP_AGENT_ENABLE"] is enabled

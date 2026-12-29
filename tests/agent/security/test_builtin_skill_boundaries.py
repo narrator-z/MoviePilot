@@ -127,19 +127,19 @@ def test_modified_builtin_skills_have_incremented_versions() -> None:
     expected_versions = {
         "browser-use": "4",
         "command-dispatch": "2",
-        "database-operation": "24",
-        "feedback-issue": "12",
+        "database-operation": "25",
+        "feedback-issue": "13",
         "anysearch": "3",
-        "moviepilot-api": "88",
+        "moviepilot-api": "90",
         "moviepilot-update": "7",
         "organize-files": "6",
         "transfer-failed-retry": "7",
         "generate-identifiers": "4",
         "create-moviepilot-plugin": "7",
         "create-moviepilot-skill": "3",
-        "publish-moviepilot-plugin": "6",
+        "publish-moviepilot-plugin": "7",
         "downloader-operation": "3",
-        "mediaserver-operation": "4",
+        "mediaserver-operation": "6",
     }
 
     for skill_name, expected_version in expected_versions.items():

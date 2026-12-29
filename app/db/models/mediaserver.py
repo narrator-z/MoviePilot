@@ -13,6 +13,7 @@ from sqlalchemy.orm import Mapped, Session, mapped_column
 
 from app.db.base import Base, execute_dml, get_id_column
 from app.db.models._constraints import media_identity_constraint
+from app.schemas.mediaserver import LOCAL_MEDIA_SERVER
 from app.schemas.types import MediaSource
 
 
@@ -47,10 +48,13 @@ class MediaServerItem(Base):
     # 备注
     note: Mapped[Optional[Any]] = mapped_column(JSON)
     # 同步时间
-    lst_mod_date: Mapped[Optional[str]] = mapped_column(String, default=datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    lst_mod_date: Mapped[Optional[str]] = mapped_column(
+        String, default=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    )
 
     __table_args__ = (
         media_identity_constraint("mediaserveritem"),
+        Index('ix_mediaserveritem_library_browse', 'server', 'library', 'item_type', 'title'),
         Index('ux_mediaserveritem_server_item_id', 'server', 'item_id', unique=True),
         Index(
             'ix_mediaserveritem_media_identity_type',
@@ -85,6 +89,22 @@ class MediaServerItem(Base):
         if server is not None:
             statement = statement.where(cls.server == server)
         db.execute(statement, execution_options={"synchronize_session": False})
+
+    @classmethod
+    def delete_by_server_itemid(cls, db: Session, server: str, item_id: str) -> int:
+        """
+        在调用方事务中删除指定服务器和条目标识对应的本地同步缓存记录。
+
+        :param db: 当前数据库会话
+        :param server: 媒体服务器配置名称
+        :param item_id: 媒体服务器条目标识
+        :return: 实际删除的行数
+        """
+        return execute_dml(
+            db,
+            delete(cls).where(cls.server == server, cls.item_id == item_id),
+            execution_options={"synchronize_session": False},
+        )
 
     @classmethod
     def delete_stale(cls, db: Session, server: str, sync_time: str) -> int:
@@ -208,6 +228,9 @@ class MediaServerItem(Base):
         )
         if server:
             statement = statement.filter(cls.server == server)
+        if not server:
+            # 未绑定成员的通用查询只包含外部缓存。本地命中由授权视图投影。
+            statement = statement.where(or_(cls.server.is_(None), cls.server != LOCAL_MEDIA_SERVER))
         result = await db.execute(statement)
         item: Optional[Self] = result.scalars().first()
         return item
@@ -223,6 +246,9 @@ class MediaServerItem(Base):
         statement = cls._cross_source_title_statement(
             title, mtype, year, media_source, server
         )
+        if not server:
+            # 未绑定成员的通用查询只包含外部缓存。本地命中由授权视图投影。
+            statement = statement.where(or_(cls.server.is_(None), cls.server != LOCAL_MEDIA_SERVER))
         result = await db.execute(statement)
         return list(result.scalars().all())
 
@@ -248,6 +274,21 @@ class MediaServerItem(Base):
             )
         if server:
             statement = statement.filter(cls.server == server)
+        if not server:
+            # 未绑定成员的通用查询只包含外部缓存。本地命中由授权视图投影。
+            statement = statement.where(or_(cls.server.is_(None), cls.server != LOCAL_MEDIA_SERVER))
         result = await db.execute(statement)
         item: Optional[Self] = result.scalars().first()
         return item
+
+
+class LocalLibraryRevision(Base):
+    """
+    与条目同事务发布的目录指纹。数据库仅在指纹与当前已核验的目录完全一致时承担分页。
+    """
+
+    # 分库固定标识，不保存路径或成员授权。
+    id = get_id_column()
+    library: Mapped[str] = mapped_column(String(48), nullable=False, unique=True)
+    # 目录、文件和附属文件的内容版本摘要。
+    fingerprint: Mapped[str] = mapped_column(String(32), nullable=False)

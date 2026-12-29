@@ -143,7 +143,9 @@ def test_migration_moves_discord_command_scope_in_the_config_transaction():
     数据库升级可重复读取，启动投影只把服务器用于命令注册。
     """
     migration = importlib.import_module("database.versions.62c91ad8b057_channel_resources")
-    stored = read_channel_resources(None, [{
+    from database.legacy.channel_resources_v1 import read_channel_resources as frozen_read
+
+    stored = frozen_read(None, [{
         "id": "discord", "name": "discord", "type": "discord", "enabled": True,
         "config": {"DISCORD_BOT_TOKEN": "fixture", "DISCORD_GUILD_ID": 23}, "switchs": ["订阅"],
     }]).model_dump(mode="json")
@@ -321,6 +323,20 @@ def test_multi_audience_rules_match_only_selected_global_route_classes(audiences
     assert matches_notification_rule(event, rule) is (not audiences or scope in audiences)
     routed = list(routed_notification_messages(event, NotificationConf(type="telegram"), (rule,), has_bound_target=True))
     assert len(routed) == int(not audiences or scope in audiences)
+
+
+@pytest.mark.parametrize(("message_type", "delivered"), [(MessageType.Plugin, True), (MessageType.Subscribe, False)])
+def test_untyped_notification_matches_plugin_rules(message_type, delivered):
+    """
+    未声明类型的通知按插件类型投递，不进入只接收其他类型的规则。
+    """
+    rule = NotificationRule(kind="bound", message_types=(message_type.value,))
+    event = Message(title="企业微信IP更新", text="IP 已变更")
+    event.set_notification_route_scope("admin")
+
+    routed = list(routed_notification_messages(event, NotificationConf(type="telegram"), (rule,), has_bound_target=True))
+
+    assert [message.title for message in routed] == (["企业微信IP更新"] if delivered else [])
 
 
 @pytest.mark.parametrize("legacy,expected", [("any", ()), ("admin", ("admin",)), ("user", ("user",)), ("all", ("all",))])

@@ -122,6 +122,7 @@ class MediaServerPlayData(BaseModel):
     url: str = Field(description="播放地址")
     item_id: Optional[str] = Field(default=None, description="媒体项目 ID")
     server_id: Optional[str] = Field(default=None, description="媒体服务器 ID")
+    server_type: Optional[str] = Field(default=None, description="媒体服务器类型，本地库为 local")
 
 
 class MediaServerExistsData(BaseModel):
@@ -152,6 +153,22 @@ class NotExistMediaInfo(BaseModel):
     require_complete_coverage: Optional[bool] = Field(default=False, description="候选资源须完整覆盖目标范围")
 
 
+class LocalScanStatus(BaseModel):
+    """
+    仅供管理员查看的进程内扫描进度，不携带物理路径和成员信息。
+    """
+
+    state: Literal["idle", "queued", "running", "complete", "failed", "stopped"] = Field(
+        default="idle", description="最近任务状态"
+    )
+    library_id: Optional[str] = Field(default=None, description="单库任务目标，空表示全库")
+    progress: int = Field(default=0, ge=0, le=100, description="完成百分比")
+    updated_at: int = Field(default=0, description="状态更新时间，Unix 秒")
+    changed: int = Field(default=0, description="本轮新增或更新的作品数")
+    removed: int = Field(default=0, description="本轮清理的过期条目数")
+    message: str = Field(default="", description="不含目录路径的扫描结果或异常提示")
+
+
 class RefreshMediaItem(BaseModel):
     """
     媒体库刷新信息。
@@ -163,6 +180,7 @@ class RefreshMediaItem(BaseModel):
     season: Optional[int] = Field(default=None, description="季编号")
     episode: Optional[int] = Field(default=None, description="集编号")
     target_path: Optional[Path] = Field(default=None, description="目录")
+    target_storage: Optional[str] = Field(default=None, description="目标存储实例，省略时为本地")
 
 
 class MediaServerPlayedRequest(BaseModel):
@@ -173,6 +191,41 @@ class MediaServerPlayedRequest(BaseModel):
     server: str = Field(..., min_length=1, description="目标媒体服务器配置名")
     item_id: str = Field(..., pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$", description="Emby/Jellyfin/Plex 媒体条目标识，只接受字母、数字、下划线和连字符")
     played: bool = Field(..., strict=True, description="True 标记已播放，False 取消已播放")
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class MediaServerDeleteRequest(BaseModel):
+    """
+    删除媒体服务器中的指定媒体条目；不接受客户端指定远端用户或令牌。
+    """
+
+    server: str = Field(..., min_length=1, max_length=120, description="目标媒体服务器配置名")
+    item_id: str = Field(
+        ...,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]*$",
+        max_length=200,
+        description="媒体服务器条目标识，只接受字母、数字、下划线和连字符",
+    )
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class MediaServerFavoriteRequest(BaseModel):
+    """
+    设置当前 MoviePilot 用户对媒体服务器条目的收藏状态（存储于独立收藏表）。
+    """
+
+    server: str = Field(..., min_length=1, max_length=120, description="目标媒体服务器配置名")
+    item_id: str = Field(..., min_length=1, max_length=200, description="媒体服务器条目标识")
+    favorite: bool = Field(..., strict=True, description="True 标记收藏，False 取消收藏")
+    server_type: Optional[str] = Field(default=None, max_length=40, description="媒体服务器类型标识")
+    item_type: Optional[str] = Field(default=None, max_length=40, description="条目维度：Movie、Series、Season、Episode 等")
+    media_type: Optional[str] = Field(default=None, max_length=40, description="统一业务媒体类型：电影、电视剧、音乐")
+    title: Optional[str] = Field(default=None, max_length=500, description="条目标题快照")
+    year: Optional[str] = Field(default=None, max_length=16, description="发行或首播年份快照")
+    link: Optional[str] = Field(default=None, max_length=1024, description="可选外部跳转地址快照")
+    use_cookies: Optional[bool] = Field(default=None, description="图片代理访问是否需要携带服务端 Cookie")
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -190,6 +243,7 @@ class MediaServerLibrary(BaseModel):
     path: Optional[Union[str, List[str]]] = Field(default=None, description="路径")
     type: Optional[str] = Field(default=None, description="类型")
     item_count: Optional[int] = Field(default=None, description="媒体库内媒体数量")
+    index_state: Optional[Literal["indexing", "offline"]] = Field(default=None, description="仅在首次建库或目录不可用时返回")
     image: Optional[str] = Field(default=None, description="封面图")
     image_list: Optional[List[str]] = Field(default=None, description="封面图列表")
     link: Optional[str] = Field(default=None, description="跳转链接")
@@ -300,6 +354,11 @@ class MediaServerChapter(BaseModel):
     start_ms: int = Field(ge=0, description="章节起点，单位为毫秒，从零开始")
     title: str = Field(default="", description="原始章节标题；为空时由客户端显示章节序号")
     image_url: Optional[str] = Field(default=None, description="可选的安全章节缩略图地址；当前未提供时为 None")
+    preview_only: Optional[bool] = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="仅用于拖动预览的采样点，不参与章节跳转或片段识别。未标识时不输出。",
+    )
     image_index: Optional[int] = Field(
         default=None,
         exclude=True,
@@ -420,6 +479,11 @@ class MediaServerMediaSource(BaseModel):
     size: Optional[int] = Field(default=None, description="文件字节大小")
     bitrate: Optional[int] = Field(default=None, description="整体码率（bps）")
     duration_ms: Optional[int] = Field(default=None, description="媒体源时长（毫秒）")
+    compatible_source_id: Optional[str] = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="当前原画对应的自适应兼容版本标识，仅在可用时返回",
+    )
     direct_url: Optional[str] = Field(
         default=None,
         description="媒体源为远端 HTTP(S) STRM 时的无凭据直链地址；本地文件源为 None",
@@ -504,6 +568,7 @@ class MediaServerBrowseItem(BaseModel):
     played_percentage: Optional[float] = Field(default=None, description="观看进度百分比（0 至 100）")
     resume_position_ms: Optional[int] = Field(default=None, description="续播位置（毫秒）")
     use_cookies: Optional[bool] = Field(default=None, description="图片代理访问是否需要携带服务端 Cookie")
+    favorite: Optional[bool] = Field(default=None, description="当前 MoviePilot 用户是否已收藏该条目")
 
 
 class MediaServerBrowsePage(BaseModel):
@@ -587,6 +652,10 @@ class MediaServerItemDetail(MediaServerBrowseItem):
     媒体服务器单个条目（电影、剧集、季、集、音乐）的完整详情。
     """
 
+    artist: Optional[str] = Field(default=None, description="音乐表演者或专辑艺人")
+    album: Optional[str] = Field(default=None, description="曲目所属专辑")
+    disc_number: Optional[int] = Field(default=None, description="所属碟号")
+    track_number: Optional[int] = Field(default=None, description="碟内曲目顺序")
     tagline: Optional[str] = Field(default=None, description="标语或副宣传语")
     official_rating: Optional[str] = Field(default=None, description="内容分级，例如 PG-13、TV-MA")
     genres: List[str] = Field(default_factory=list, description="风格与分类标签")
@@ -855,3 +924,8 @@ class MediaServerPlayItem(BaseModel):
     BackdropImageTags: Optional[List[str]] = Field(default_factory=list, description="背景图的服务端图片标签")
     server_type: Optional[str] = Field(default=None, description="媒体服务器类型：emby、jellyfin、plex 等")
     use_cookies: Optional[bool] = Field(default=None, description="飞牛的图片需要Cookies")
+    favorite: Optional[bool] = Field(default=None, description="当前 MoviePilot 用户是否已收藏该条目")
+
+
+# 跨端持久化的本地库服务器名，不用于识别外部服务器的品牌。
+LOCAL_MEDIA_SERVER = "MoviePilot Local"

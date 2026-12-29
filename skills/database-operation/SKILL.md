@@ -1,6 +1,6 @@
 ---
 name: database-operation
-version: 24
+version: 25
 description: >-
   Use this skill when you need to inspect, query, maintain, or carefully modify
   the MoviePilot database. This skill uses the bundled scripts/mp-db.py helper,
@@ -246,11 +246,23 @@ and pass the flag only for an explicitly authorized repair.
 - Write boundary: Written atomically with new downloads; reuse preserves the owner and history cleanup keeps the binding. Never forge owners or use direct writes to claim another account's tasks.
 - Columns: `id`, `downloader`, `download_hash`, `owner_identity`, `history_id`
 
+### `locallibraryrevision`
+- Purpose: Stores the last published directory fingerprint for each local library.
+- Useful queries: Checking whether an indexed library has a current snapshot after a refresh.
+- Write boundary: The synchronizer publishes these fingerprints and media rows together. Refresh the library to rebuild them.
+- Columns: `id`, `library`, `fingerprint`
+
 ### `mcpapikey`
 - Purpose: Stores per-user personal MCP API key metadata, expiry, last-used timestamp, and SHA-256 digests; raw secrets are never stored and credentials are restricted to MCP endpoints.
 - Useful queries: Authorized diagnostics of a user's MCP key ownership, expiry, or revocation status without disclosing digests.
 - Write boundary: Security-sensitive; create or revoke only through the authenticated /api/v1/mcp/keys API. Never insert keys, extend expiry, change ownership, or copy digests into login credentials.
 - Columns: `id`, `key_id`, `user_id`, `owner`, `name`, `key_prefix`, `secret_digest`, `read_only`, `scopes`, `created_at`, `expires_at`, `last_used_at`
+
+### `mediaserverfavorite`
+- Purpose: Stores per-user media-server item favorites keyed by immutable owner identity, server name, and item ID.
+- Useful queries: Checking or listing a user's favorited movies, series, seasons, or episodes across media servers.
+- Write boundary: Manage changes through the mediaserver favorite API endpoints so ownership and metadata snapshots stay valid.
+- Columns: `id`, `user_id`, `owner`, `server`, `server_type`, `item_id`, `item_type`, `media_type`, `title`, `year`, `link`, `use_cookies`, `created_at`
 
 ### `mediaserveritem`
 - Purpose: Stores the local index and canonical media identity projected from media-server libraries.

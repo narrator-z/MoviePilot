@@ -13,6 +13,7 @@ from app.agent.policy.contracts import (
     RecoveryMode,
     ResultSensitivity,
 )
+from app.domain.authorization import channel_operation_grant
 
 
 class ApiIdentityScope(str, Enum):
@@ -40,6 +41,7 @@ class ApiOperationSpec:
     :param recovery: 该操作提供的恢复或结果核对机制
     :param result_sensitivity: 操作结果的敏感等级
     :param identity_scope: API 应使用的身份范围，默认绑定当前用户
+    :param channel_capability: 渠道成员调用该 operation 需要的独立能力
     """
 
     operation_id: str
@@ -49,6 +51,7 @@ class ApiOperationSpec:
     recovery: RecoveryMode
     result_sensitivity: ResultSensitivity
     identity_scope: ApiIdentityScope = ApiIdentityScope.BOUND_USER
+    channel_capability: str | None = None
 
     def __post_init__(self) -> None:
         """
@@ -61,6 +64,14 @@ class ApiOperationSpec:
             or self.result_sensitivity is not ResultSensitivity.NORMAL
         ):
             raise ValueError("公共 API 身份不能用于敏感读取、管理员操作或写操作")
+        grant = channel_operation_grant(self.operation_id)
+        if grant is not None:
+            if grant.public != (self.identity_scope is ApiIdentityScope.PUBLIC):
+                raise ValueError("渠道 operation 的公共标记与 API 身份范围不一致")
+            if grant.scope != self.channel_capability:
+                raise ValueError("渠道 operation 的能力标记与共享注册表不一致")
+        elif self.channel_capability is not None:
+            raise ValueError("未注册的渠道 operation 不能声明成员能力")
 
 
 @dataclass(frozen=True)
@@ -95,6 +106,7 @@ def _spec(
     """
     构造不可变 API 操作描述。
     """
+    grant = channel_operation_grant(operation_id)
     return ApiOperationSpec(
         operation_id=operation_id,
         effect=effect,
@@ -105,6 +117,7 @@ def _spec(
         identity_scope=identity_scope or (
             ApiIdentityScope.ADMIN if required_role is _ADMIN else ApiIdentityScope.BOUND_USER
         ),
+        channel_capability=grant.scope if grant is not None else None,
     )
 
 
@@ -295,6 +308,13 @@ API_PARITY_OPERATION_SPECS: tuple[ApiOperationSpec, ...] = (
         confirmation=_CONFIRM,
         recovery=RecoveryMode.RECONCILE,
     ),
+)
+
+
+API_FILTER_DRAFT_OPERATION_SPECS: tuple[ApiOperationSpec, ...] = (
+    _admin_read("filter.draft"),
+    _admin_read("filter.draft.check"),
+    _write("filter.draft.save", recovery=RecoveryMode.TRANSACTION),
 )
 
 API_MUSIC_OPERATION_SPECS: tuple[ApiOperationSpec, ...] = (
@@ -660,6 +680,7 @@ API_EXTENDED_OPERATION_SPECS: tuple[ApiOperationSpec, ...] = (
 API_OPERATION_SPECS: tuple[ApiOperationSpec, ...] = (
     *API_FIRST_BATCH_OPERATION_SPECS,
     *API_PARITY_OPERATION_SPECS,
+    *API_FILTER_DRAFT_OPERATION_SPECS,
     *API_MUSIC_OPERATION_SPECS,
     *API_SYSTEM_OPERATION_SPECS,
     *API_EXTENDED_OPERATION_SPECS,
@@ -740,6 +761,9 @@ API_OPERATION_ROUTES: dict[str, ApiOperationRoute] = {
     "search.torrents": ApiOperationRoute("GET", "/api/v1/search/media/{media_id}"),
     "search.results": ApiOperationRoute("GET", "/api/v1/search/last/context"),
     "filter.builtin": ApiOperationRoute("GET", "/api/v1/rule/builtin"),
+    "filter.draft": ApiOperationRoute("GET", "/api/v1/rule/draft"),
+    "filter.draft.check": ApiOperationRoute("POST", "/api/v1/rule/draft/check"),
+    "filter.draft.save": ApiOperationRoute("POST", "/api/v1/rule/draft/save"),
     "filter.custom": ApiOperationRoute("GET", "/api/v1/rule/custom"),
     "filter.groups": ApiOperationRoute("GET", "/api/v1/rule/groups"),
     "filter.custom.add": ApiOperationRoute("POST", "/api/v1/rule/custom"),
@@ -962,6 +986,7 @@ __all__ = [
     "API_UNBOUND_READ_OPERATIONS",
     "API_FIRST_BATCH_OPERATION_SPECS",
     "API_EXTENDED_OPERATION_SPECS",
+    "API_FILTER_DRAFT_OPERATION_SPECS",
     "API_MUSIC_OPERATION_SPECS",
     "API_OPERATION_BY_ID",
     "API_OPERATION_ROUTES",

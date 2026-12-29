@@ -7,6 +7,7 @@ from enum import Enum as _Enum
 from pathlib import Path
 from typing import Annotated as _Annotated
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set
+from typing import Literal as _Literal
 from typing import Self as _Self
 from typing import Union as _Union
 
@@ -189,11 +190,78 @@ class SiteEventData(ExtensibleEventData):
 
 class HistoryDeletedEventData(ExtensibleEventData):
     """
-    历史记录删除事件的兼容载荷。
+    整理历史删除事件的广播载荷。
+
+    单条删除整理记录进入删除步骤后发送：有数据库变更时在事务提交成功后发送，提交
+    失败不发送。文件步骤失败、历史记录被保留时仍会发送，因为失败的步骤也可能已经
+    改变磁盘（例如文件已删而空目录清理失败）。收到事件不代表记录或文件已删除，
+    订阅方和工作流应按 ``history_deleted`` 与 ``source_status``、``destination_status``
+    判断实际结果。载荷同时携带原整理记录中的媒体身份与展示字段
+    （``title``、``year``、``type``、``media_source``、``media_id``、``seasons``、
+    ``episodes``、``image``）及关联下载信息（``downloader``、``download_hash``），
+    方便订阅方展示、归类和定位而无需二次查库。批量清空旧整理记录、定期维护清理、
+    重新整理前清理旧记录以及同源覆盖替换均不发送本事件。全部字段均允许为空，以
+    兼容既有订阅方与自定义触发。
     """
 
     history_id: Optional[int] = Field(default=None, description="历史记录 ID")
+    title: Optional[str] = Field(default=None, description="识别出的标准媒体标题")
+    year: Optional[str] = Field(default=None, description="媒体发行年份")
+    type: Optional[str] = Field(default=None, description="媒体类型，区分电影、电视剧和音乐")
+    media_source: Optional[str] = Field(default=None, description="媒体数据源标识，与 media_id 配对使用")
+    media_id: Optional[str] = Field(default=None, description="数据源原生媒体 ID")
+    seasons: Optional[str] = Field(default=None, description="已识别的季号或季范围文本")
+    episodes: Optional[str] = Field(default=None, description="已识别的集号或集范围文本")
+    image: Optional[str] = Field(default=None, description="关联媒体的展示图片地址")
     src: Optional[str] = Field(default=None, description="关联源路径")
+    src_storage: Optional[str] = Field(
+        default=None,
+        description="本次删除实际使用的源存储实例 ID（未登记的旧引用原样保留）",
+    )
+    src_fileitem: Optional[EventJsonValue] = Field(
+        default=None,
+        description="已绑定本次删除存储实例的源文件项快照；历史中缺失或无效时为空",
+    )
+    dest: Optional[str] = Field(default=None, description="关联目标路径")
+    dest_storage: Optional[str] = Field(
+        default=None,
+        description="本次删除实际使用的目标存储实例 ID（未登记的旧引用原样保留）",
+    )
+    dest_fileitem: Optional[EventJsonValue] = Field(
+        default=None,
+        description="已绑定本次删除存储实例的目标文件项快照；历史中缺失或无效时为空",
+    )
+    downloader: Optional[str] = Field(default=None, description="关联下载器名称")
+    download_hash: Optional[str] = Field(default=None, description="关联下载任务 hash")
+    delete_source: Optional[bool] = Field(default=None, description="本次删除是否请求同步删除源文件")
+    delete_destination: Optional[bool] = Field(default=None, description="本次删除是否请求同步删除目标文件")
+    source_status: Optional[
+        _Literal["not_requested", "deleted", "already_missing", "failed"]
+    ] = Field(
+        default=None,
+        description=(
+            "源文件删除步骤结果，沿用删除接口分项状态："
+            "not_requested 未请求、deleted 已删除、already_missing 原目标已不存在、"
+            "failed 删除或校验失败；记录被保留时也会随事件携带"
+        ),
+    )
+    destination_status: Optional[
+        _Literal["not_requested", "deleted", "already_missing", "failed"]
+    ] = Field(
+        default=None,
+        description=(
+            "目标文件删除步骤结果，沿用删除接口分项状态："
+            "not_requested 未请求、deleted 已删除、already_missing 原目标已不存在、"
+            "failed 删除或校验失败；记录被保留时也会随事件携带"
+        ),
+    )
+    history_deleted: Optional[bool] = Field(
+        default=None,
+        description=(
+            "整理历史记录本身是否已从数据库删除；有文件步骤未完成导致记录被保留时"
+            "同样会发送本事件，此时该字段为 False"
+        ),
+    )
 
 
 class DownloadFileDeletedEventData(ExtensibleEventData):
@@ -238,6 +306,92 @@ class NoticeMessageEventData(ExtensibleEventData):
     userid: Optional[Any] = Field(default=None, description="目标用户 ID")
     channel: Optional[Any] = Field(default=None, description="目标消息渠道")
     source: Optional[str] = Field(default=None, description="消息来源")
+
+
+class NotificationEventData(ExtensibleEventData):
+    """
+    通知生命周期广播事件载荷。
+
+    准备阶段包含 prepared、handled、cancelled 和 queued。单次发送结果包含 sent、
+    confirmed、failed、unknown 和 skipped。强制私聊、审批回执和任务结果省略展示内容与目标。
+    渠道凭据、内部授权上下文和原始异常不进入载荷。
+    """
+
+    status: str = Field(description="通知生命周期状态")
+    type: Optional[Any] = Field(default=None, description="兼容消息类型")
+    title: Optional[str] = Field(default=None, description="消息标题")
+    text: Optional[str] = Field(default=None, description="消息正文")
+    image: Optional[str] = Field(default=None, description="消息图片")
+    poster: Optional[str] = Field(default=None, description="消息海报")
+    link: Optional[str] = Field(default=None, description="消息链接")
+    parse_mode: Optional[str] = Field(default=None, description="文本格式提示")
+    userid: Optional[Any] = Field(default=None, description="目标用户 ID")
+    channel: Optional[Any] = Field(default=None, description="目标消息渠道")
+    source: Optional[str] = Field(default=None, description="消息来源")
+    success: Optional[bool] = Field(default=None, description="渠道确认时为真，失败或取消时为假，其余为空")
+    error: Optional[str] = Field(default=None, description="失败时为固定错误类别 delivery_failed")
+
+
+class NotificationInterceptEventData(NotificationEventData):
+    """
+    通知发送前链式拦截载荷。
+
+    插件可以修改标题、正文和展示字段，或将 ``cancel`` 置为 True。路由目标、
+    授权上下文、连接身份和历史记录标志不会从该载荷回写，避免事件处理器改变
+    通知的安全边界。
+    """
+
+    status: str = Field(default="intercepting", description="拦截阶段")
+    cancel: bool = Field(default=False, description="是否取消当前通知")
+    reason: Optional[str] = Field(default=None, description="取消原因")
+
+
+class ChannelAuthorizationEventData(ExtensibleEventData):
+    """
+    渠道授权生命周期广播事件载荷。
+
+    事件只暴露渠道成员稳定身份和审批结果，不暴露内部业务账号身份、网页登录
+    令牌或关联码。删除事件的 ``status`` 为 ``deleted``。
+    """
+
+    action: str = Field(description="requested、approve、reject、disable、update 或 delete")
+    member_id: str = Field(description="渠道成员稳定身份")
+    notification_id: str = Field(description="通知实例稳定身份")
+    channel: str = Field(description="平台渠道名称")
+    sender_id: str = Field(description="平台发送者稳定标识")
+    display_name: str = Field(default="", description="仅供核对的显示名称")
+    status: str = Field(description="当前授权状态")
+    role: str = Field(description="当前成员角色")
+    scopes: list[str] = Field(default_factory=list, description="当前渠道能力范围")
+    previous_status: Optional[str] = Field(default=None, description="变更前状态")
+    previous_role: Optional[str] = Field(default=None, description="变更前角色")
+    previous_scopes: list[str] = Field(default_factory=list, description="变更前能力范围")
+    reviewer_id: Optional[int] = Field(default=None, description="执行审批的系统管理员主键")
+    reused: bool = Field(default=False, description="申请是否复用了已有记录")
+
+
+class ChannelAuthorizationInterceptEventData(ExtensibleEventData):
+    """
+    渠道申请、批准和新增权限前的链式拦截载荷。
+
+    插件只能否决操作或从 ``scopes`` 中移除能力。宿主始终使用原始请求中的
+    ``requested_status`` 和 ``requested_role``，因此事件处理器不能授予管理员角色、
+    改变审批动作或绕过系统管理员身份与版本校验。
+    """
+
+    action: str = Field(description="request、approve 或 update，撤权不触发拦截")
+    member_id: str = Field(description="渠道成员稳定身份")
+    notification_id: str = Field(description="通知实例稳定身份")
+    channel: str = Field(description="平台渠道名称")
+    sender_id: str = Field(description="平台发送者稳定标识")
+    current_status: str = Field(description="变更前状态")
+    current_role: str = Field(description="变更前角色")
+    current_scopes: list[str] = Field(default_factory=list, description="变更前能力范围")
+    requested_status: str = Field(description="系统管理员请求的状态")
+    requested_role: str = Field(description="系统管理员请求的角色")
+    scopes: list[str] = Field(default_factory=list, description="事件处理器可收窄的能力范围")
+    cancel: bool = Field(default=False, description="是否否决本次变更")
+    reason: Optional[str] = Field(default=None, description="否决原因")
 
 
 class SubscribeCompleteEventData(ExtensibleEventData):

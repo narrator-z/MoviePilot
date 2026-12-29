@@ -6,8 +6,10 @@
 import copy
 import re
 import threading
-from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Protocol
 from typing import Literal as TypingLiteral
 
@@ -37,11 +39,13 @@ from app.application.subscription.contract import (
     SubscriptionSnapshot,
 )
 from app.domain.context import MediaInfo
+from app.runtime.thread import ThreadHelper
 from app.schemas.common import JsonData
-from app.schemas.rule import CustomRule, FilterRuleGroup
+from app.schemas.rule import CustomRule, FilterRuleGroup, RuleDraftAnalysis
 from app.schemas.types import SystemConfigKey
 
 if TYPE_CHECKING:
+    from app.domain.filtering import FilterLevel
     from app.schemas.search import SearchDiagnosticRuleGroup, SearchDiagnosticWarning
 
 _RULE_GROUP_LIST_CONFIG_KEYS = (
@@ -104,6 +108,40 @@ class RuleGroupMutationConflictError(RuntimeError):
     """
 
 
+class RuleAnalysisPort(Protocol):
+    """
+    比较当前事务的两组规则快照，不在分析中修改配置或读取数据库。
+    """
+
+    def validate_changes(
+        self,
+        *,
+        previous_groups: list[dict[str, JsonData]],
+        previous_custom_rules: list[dict[str, JsonData]],
+        rule_groups: list[dict[str, JsonData]],
+        custom_rules: list[dict[str, JsonData]],
+        rule_id_mapping: Optional[Mapping[str, Optional[str]]],
+        group_name_mapping: Mapping[str, Optional[str]],
+        revision: str = "",
+        check_only: bool = False,
+    ) -> RuleDraftAnalysis:
+        """
+        同步校验最终快照；调用方仅在校验通过后暂存变更。
+
+        :param previous_groups: 锁定后读取的旧规则组
+        :param previous_custom_rules: 同一事务读取的旧自定义规则
+        :param rule_groups: 目标规则组，表达式使用最终 ID
+        :param custom_rules: 目标自定义规则
+        :param revision: 完整配置版本；留空时由旧快照计算
+        :param check_only: 手动检查返回冲突，不拒绝新增冲突
+        :param rule_id_mapping: 原 ID 到最终 ID 的映射，删除项映射到 None
+        :param group_name_mapping: 原组名到最终组名的映射，删除项映射到 None
+        :return: 与提交内容对应的完整分析结果
+        :raises ValueError: 新增确定冲突或提交了无效定义
+        """
+        ...
+
+
 class RuleStringValidationError(ValueError):
     """
     不包含解析器输入摘要的规则配置定位信息。
@@ -162,10 +200,12 @@ class RuleGroupMutation:
 
     :param configurations: 本次事务提交后的规则定义与相关系统配置值
     :param subscriptions: 本次事务中已更新规则组引用的订阅记录
+    :param diagnostics: 事务内与最终快照一并校验得到的冲突诊断
     """
 
     configurations: Mapping[SystemConfigKey, JsonData]
     subscriptions: tuple[RuleGroupSubscriptionChange, ...]
+    diagnostics: RuleDraftAnalysis
 
     def to_dict(self) -> dict[str, JsonData]:
         """
@@ -183,8 +223,7 @@ class RuleGroupMutation:
 
 def _map_rule_group_names(
     values: object,
-    previous_name: Optional[str],
-    current_name: Optional[str],
+    name_mapping: Mapping[str, Optional[str]],
     valid_names: set[str],
 ) -> list[str]:
     """
@@ -192,20 +231,16 @@ def _map_rule_group_names(
     """
     result: list[str] = []
     for raw_name in values if isinstance(values, list) else []:
-        name = str(raw_name)
-        if previous_name is not None and name == previous_name:
-            if current_name is None:
-                continue
-            name = current_name
-        if name in valid_names and name not in result:
+        original_name = str(raw_name)
+        name = name_mapping.get(original_name, original_name)
+        if name is not None and name in valid_names and name not in result:
             result.append(name)
     return result
 
 
 def _rewrite_default_config(
     value: object,
-    previous_name: Optional[str],
-    current_name: Optional[str],
+    name_mapping: Mapping[str, Optional[str]],
     valid_names: set[str],
 ) -> dict[str, JsonData]:
     """
@@ -214,12 +249,80 @@ def _rewrite_default_config(
     original = copy.deepcopy(value) if isinstance(value, dict) else {}
     original_groups = original.get("filter_groups")
     updated_groups = _map_rule_group_names(
-        original_groups, previous_name, current_name, valid_names
+        original_groups, name_mapping, valid_names
     )
     if updated_groups == (original_groups or []):
         return original
     original["filter_groups"] = updated_groups
     return original
+
+
+def _rule_definition_snapshot(
+    value: JsonData,
+    expected: Optional[list[dict[str, JsonData]]],
+    label: str,
+) -> list[dict[str, JsonData]]:
+    """
+    核对加锁后的快照；未配置时按空集合处理，拒绝覆盖并发修改。
+
+    :param value: 事务锁内读取的规则定义配置
+    :param expected: 提交依据的快照，纯规则组修改可不指定旧自定义规则
+    :param label: 发生冲突时供用户定位的配置项名称
+    :return: 不共享可变值的字典定义集合
+    :raises RuleGroupMutationConflictError: 提交的预期快照与事务中读取的值不同
+    """
+    if value is None:
+        value = []
+    if expected is not None and _canonical_rule_definition_snapshot(value) != _canonical_rule_definition_snapshot(expected):
+        raise RuleGroupMutationConflictError(f"{label}已被其他请求修改，请重新读取后再试")
+    if not isinstance(value, list):
+        raise ValueError(f"{label}应为列表")
+    definitions: list[dict[str, JsonData]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            raise ValueError(f"{label}包含无效配置项")
+        definitions.append(copy.deepcopy(item))
+    return definitions
+
+
+def _canonical_rule_definition_snapshot(value: object) -> object:
+    """
+    只折叠可选字段的 JSON 空值差异，维持旧模型与草稿的 CAS 兼容。
+
+    :param value: 原配置或模型投影中的完整规则定义
+    :return: 缺失字段与显式空值等价的稳定比较投影
+    """
+    if not isinstance(value, list):
+        return value
+    normalized = []
+    for item in value:
+        if not isinstance(item, dict):
+            return value
+        normalized.append({
+            key: nested
+            for key, nested in item.items()
+            if nested is not None and not (key == "conflict_groups" and nested == [])
+        })
+    return normalized
+
+
+def _rule_group_name_mapping(
+    previous_name: Optional[str],
+    current_name: Optional[str],
+    name_mapping: Optional[Mapping[str, Optional[str]]],
+) -> dict[str, Optional[str]]:
+    """
+    合并历史单项改名参数与基于原身份的批量引用映射。
+
+    :param previous_name: 历史调用方传入的原规则组名称
+    :param current_name: 历史调用方传入的目标名称，None 表示删除
+    :param name_mapping: 联合草稿声明的原名称到最终名称映射
+    :return: 仅对原引用应用一次的最终名称映射
+    """
+    result = dict(name_mapping or {})
+    if previous_name is not None and previous_name != current_name:
+        result[previous_name] = current_name
+    return result
 
 
 def _subscription_change(
@@ -248,14 +351,18 @@ class SyncRuleGroupMutationService:
         subscriptions: SubscriptionReferenceStagingPort,
         unit_of_work: SyncUnitOfWork,
         publish: Callable[[Mapping[SystemConfigKey, JsonData]], None],
+        analysis: RuleAnalysisPort,
     ) -> None:
         """
-        注入共享 Session 的端口、UoW 和必填提交后快照发布器。
+        注入共享 Session 的端口、UoW、提交后发布器和进程级分析服务。
+
+        :param analysis: 同步和异步写入共用的有界规则分析服务
         """
         self._configuration = configuration
         self._subscriptions = subscriptions
         self._unit_of_work = unit_of_work
         self._publish = publish
+        self._analysis = analysis
 
     def apply(
         self,
@@ -266,9 +373,25 @@ class SyncRuleGroupMutationService:
         expected_custom_rules: Optional[list[dict[str, JsonData]]] = None,
         previous_name: Optional[str] = None,
         current_name: Optional[str] = None,
+        rule_id_mapping: Optional[Mapping[str, Optional[str]]] = None,
+        group_name_mapping: Optional[Mapping[str, Optional[str]]] = None,
+        expected_revision: str = "",
     ) -> RuleGroupMutation:
         """
         原子保存规则组及可选自定义规则，并重写全部规则组引用。
+
+        :param rule_groups: 按最终顺序排列的规则组
+        :param expected_rule_groups: 本次更新依据的完整旧组快照
+        :param custom_rules: 可选的完整目标自定义规则
+        :param expected_custom_rules: 同一事务应匹配的旧自定义规则快照
+        :param previous_name: 兼容单组改名调用的原组名
+        :param current_name: 兼容单组改名调用的最终组名，None 表示删除
+        :param rule_id_mapping: 原规则 ID 到最终 ID 的映射；None 表示删除
+        :param group_name_mapping: 原组名到最终组名的映射；None 表示删除
+        :param expected_revision: 完整草稿的原始内容版本，旧单项接口仅核对模型快照
+        :return: 已原子提交的配置和订阅引用变更
+        :raises RuleGroupMutationConflictError: 当前配置不再匹配旧快照
+        :raises ValueError: 新快照包含无效定义或新增的确定冲突
         """
         if (custom_rules is None) != (expected_custom_rules is None):
             raise ValueError("自定义规则写入必须同时提供当前快照和目标值")
@@ -278,8 +401,9 @@ class SyncRuleGroupMutationService:
                 expected_rule_groups,
                 custom_rules,
                 expected_custom_rules,
-                previous_name,
-                current_name,
+                rule_id_mapping,
+                _rule_group_name_mapping(previous_name, current_name, group_name_mapping),
+                expected_revision,
             )
             self._unit_of_work.commit()
         except Exception:
@@ -294,8 +418,9 @@ class SyncRuleGroupMutationService:
         expected_rule_groups: list[dict[str, JsonData]],
         custom_rules: Optional[list[dict[str, JsonData]]],
         expected_custom_rules: Optional[list[dict[str, JsonData]]],
-        previous_name: Optional[str],
-        current_name: Optional[str],
+        rule_id_mapping: Optional[Mapping[str, Optional[str]]],
+        group_name_mapping: Mapping[str, Optional[str]],
+        expected_revision: str,
     ) -> RuleGroupMutation:
         """
         在同步 Session 中锁定事实源并暂存全部变化。
@@ -310,43 +435,46 @@ class SyncRuleGroupMutationService:
         original_definitions = self._configuration.get_for_update(
             SystemConfigKey.UserFilterRuleGroups
         )
-        if (
-            (original_definitions or []) != expected_rule_groups
-            and original_definitions != definitions
-        ):
-            raise RuleGroupMutationConflictError("规则组已被其他请求修改，请重新读取后再试")
-        if original_definitions != definitions:
+        original_custom_rules = self._configuration.get_for_update(
+            SystemConfigKey.CustomFilterRules
+        )
+        previous_groups = _rule_definition_snapshot(original_definitions, expected_rule_groups, "规则组")
+        previous_custom = _rule_definition_snapshot(
+            original_custom_rules, expected_custom_rules, "自定义规则"
+        )
+        custom_definitions = copy.deepcopy(custom_rules) if custom_rules is not None else previous_custom
+        diagnostics = self._analysis.validate_changes(
+            previous_groups=previous_groups,
+            previous_custom_rules=previous_custom,
+            rule_groups=definitions,
+            custom_rules=custom_definitions,
+            rule_id_mapping=rule_id_mapping,
+            group_name_mapping=group_name_mapping,
+            revision=expected_revision,
+        )
+        if previous_groups != definitions:
             definition_payload = list[JsonData](definitions)
             self._configuration.stage_set(
                 SystemConfigKey.UserFilterRuleGroups, definition_payload
             )
             changes[SystemConfigKey.UserFilterRuleGroups] = definition_payload
 
-        if custom_rules is not None:
-            assert expected_custom_rules is not None
-            custom_definitions = copy.deepcopy(custom_rules)
-            original_custom_rules = self._configuration.get_for_update(
-                SystemConfigKey.CustomFilterRules
+        if previous_custom != custom_definitions:
+            custom_payload = list[JsonData](custom_definitions)
+            self._configuration.stage_set(
+                SystemConfigKey.CustomFilterRules,
+                custom_payload,
             )
-            if (
-                (original_custom_rules or []) != expected_custom_rules
-                and original_custom_rules != custom_definitions
-            ):
-                raise RuleGroupMutationConflictError(
-                    "自定义规则已被其他请求修改，请重新读取后再试"
-                )
-            if original_custom_rules != custom_definitions:
-                custom_payload = list[JsonData](custom_definitions)
-                self._configuration.stage_set(
-                    SystemConfigKey.CustomFilterRules,
-                    custom_payload,
-                )
-                changes[SystemConfigKey.CustomFilterRules] = custom_payload
+            changes[SystemConfigKey.CustomFilterRules] = custom_payload
+
+        # 旧设置入口整批替换时可能没有改名映射，仍需按实际删除的组清理引用。
+        if not group_name_mapping and all(group.get("name") in valid_names for group in previous_groups):
+            return RuleGroupMutation(changes, (), diagnostics)
 
         for key in _RULE_GROUP_LIST_CONFIG_KEYS:
             original = self._configuration.get_for_update(key)
             list_updated = _map_rule_group_names(
-                original, previous_name, current_name, valid_names
+                original, group_name_mapping, valid_names
             )
             if list_updated != (original or []):
                 list_payload = list[JsonData](list_updated)
@@ -356,7 +484,7 @@ class SyncRuleGroupMutationService:
         for key in _RULE_GROUP_DEFAULT_CONFIG_KEYS:
             original = self._configuration.get_for_update(key)
             default_updated = _rewrite_default_config(
-                original, previous_name, current_name, valid_names
+                original, group_name_mapping, valid_names
             )
             if default_updated != (original or {}):
                 self._configuration.stage_set(key, default_updated)
@@ -366,7 +494,7 @@ class SyncRuleGroupMutationService:
         for subscription in self._subscriptions.list_for_reference_rewrite():
             original = list(subscription.filter_groups or [])
             updated = _map_rule_group_names(
-                original, previous_name, current_name, valid_names
+                original, group_name_mapping, valid_names
             )
             if updated == original:
                 continue
@@ -375,7 +503,7 @@ class SyncRuleGroupMutationService:
                 SubscriptionPatch({"filter_groups": list[JsonData](updated)}),
             )
             subscription_changes.append(_subscription_change(subscription, updated))
-        return RuleGroupMutation(changes, tuple(subscription_changes))
+        return RuleGroupMutation(changes, tuple(subscription_changes), diagnostics)
 
 
 class AsyncRuleGroupMutationService:
@@ -389,14 +517,18 @@ class AsyncRuleGroupMutationService:
         subscriptions: SubscriptionReferenceStagingPort,
         unit_of_work: AsyncRuleGroupUnitOfWork,
         publish: Callable[[Mapping[SystemConfigKey, JsonData]], Awaitable[None]],
+        analysis: RuleAnalysisPort,
     ) -> None:
         """
-        注入共享 AsyncSession 的端口、UoW 和必填提交后快照发布器。
+        注入共享 AsyncSession 的端口、UoW、提交后发布器和进程级分析服务。
+
+        :param analysis: 全部宿主规则写入入口共用的有界规则分析服务
         """
         self._configuration = configuration
         self._subscriptions = subscriptions
         self._unit_of_work = unit_of_work
         self._publish = publish
+        self._analysis = analysis
 
     async def apply(
         self,
@@ -407,9 +539,25 @@ class AsyncRuleGroupMutationService:
         expected_custom_rules: Optional[list[dict[str, JsonData]]] = None,
         previous_name: Optional[str] = None,
         current_name: Optional[str] = None,
+        rule_id_mapping: Optional[Mapping[str, Optional[str]]] = None,
+        group_name_mapping: Optional[Mapping[str, Optional[str]]] = None,
+        expected_revision: str = "",
     ) -> RuleGroupMutation:
         """
         异步原子保存规则组及可选自定义规则，并重写全部引用。
+
+        :param rule_groups: 按最终顺序排列的规则组
+        :param expected_rule_groups: 本次更新依据的完整旧组快照
+        :param custom_rules: 可选的完整目标自定义规则
+        :param expected_custom_rules: 同一事务应匹配的旧自定义规则快照
+        :param previous_name: 兼容单组改名调用的原组名
+        :param current_name: 兼容单组改名调用的最终组名，None 表示删除
+        :param rule_id_mapping: 原规则 ID 到最终 ID 的映射；None 表示删除
+        :param group_name_mapping: 原组名到最终组名的映射；None 表示删除
+        :param expected_revision: 完整草稿的原始内容版本，旧单项接口仅核对模型快照
+        :return: 已原子提交的配置和订阅引用变更
+        :raises RuleGroupMutationConflictError: 当前配置不再匹配旧快照
+        :raises ValueError: 新快照包含无效定义或新增的确定冲突
         """
         if (custom_rules is None) != (expected_custom_rules is None):
             raise ValueError("自定义规则写入必须同时提供当前快照和目标值")
@@ -419,8 +567,9 @@ class AsyncRuleGroupMutationService:
                 expected_rule_groups,
                 custom_rules,
                 expected_custom_rules,
-                previous_name,
-                current_name,
+                rule_id_mapping,
+                _rule_group_name_mapping(previous_name, current_name, group_name_mapping),
+                expected_revision,
             )
             await self._unit_of_work.commit()
         except Exception:
@@ -435,8 +584,9 @@ class AsyncRuleGroupMutationService:
         expected_rule_groups: list[dict[str, JsonData]],
         custom_rules: Optional[list[dict[str, JsonData]]],
         expected_custom_rules: Optional[list[dict[str, JsonData]]],
-        previous_name: Optional[str],
-        current_name: Optional[str],
+        rule_id_mapping: Optional[Mapping[str, Optional[str]]],
+        group_name_mapping: Mapping[str, Optional[str]],
+        expected_revision: str,
     ) -> RuleGroupMutation:
         """
         在 AsyncSession 中锁定事实源并暂存全部变化。
@@ -451,45 +601,47 @@ class AsyncRuleGroupMutationService:
         original_definitions = await self._configuration.async_get_for_update(
             SystemConfigKey.UserFilterRuleGroups
         )
-        if (
-            (original_definitions or []) != expected_rule_groups
-            and original_definitions != definitions
-        ):
-            raise RuleGroupMutationConflictError("规则组已被其他请求修改，请重新读取后再试")
-        if original_definitions != definitions:
+        original_custom_rules = await self._configuration.async_get_for_update(
+            SystemConfigKey.CustomFilterRules
+        )
+        previous_groups = _rule_definition_snapshot(original_definitions, expected_rule_groups, "规则组")
+        previous_custom = _rule_definition_snapshot(
+            original_custom_rules, expected_custom_rules, "自定义规则"
+        )
+        custom_definitions = copy.deepcopy(custom_rules) if custom_rules is not None else previous_custom
+        diagnostics = await ThreadHelper().run(
+            self._analysis.validate_changes,
+            previous_groups=previous_groups,
+            previous_custom_rules=previous_custom,
+            rule_groups=definitions,
+            custom_rules=custom_definitions,
+            rule_id_mapping=rule_id_mapping,
+            group_name_mapping=group_name_mapping,
+            revision=expected_revision,
+        )
+        if previous_groups != definitions:
             definition_payload = list[JsonData](definitions)
             await self._configuration.async_stage_set(
                 SystemConfigKey.UserFilterRuleGroups, definition_payload
             )
             changes[SystemConfigKey.UserFilterRuleGroups] = definition_payload
 
-        if custom_rules is not None:
-            assert expected_custom_rules is not None
-            custom_definitions = copy.deepcopy(custom_rules)
-            original_custom_rules = (
-                await self._configuration.async_get_for_update(
-                    SystemConfigKey.CustomFilterRules
-                )
+        if previous_custom != custom_definitions:
+            custom_payload = list[JsonData](custom_definitions)
+            await self._configuration.async_stage_set(
+                SystemConfigKey.CustomFilterRules,
+                custom_payload,
             )
-            if (
-                (original_custom_rules or []) != expected_custom_rules
-                and original_custom_rules != custom_definitions
-            ):
-                raise RuleGroupMutationConflictError(
-                    "自定义规则已被其他请求修改，请重新读取后再试"
-                )
-            if original_custom_rules != custom_definitions:
-                custom_payload = list[JsonData](custom_definitions)
-                await self._configuration.async_stage_set(
-                    SystemConfigKey.CustomFilterRules,
-                    custom_payload,
-                )
-                changes[SystemConfigKey.CustomFilterRules] = custom_payload
+            changes[SystemConfigKey.CustomFilterRules] = custom_payload
+
+        # 旧设置入口整批替换时可能没有改名映射，仍需按实际删除的组清理引用。
+        if not group_name_mapping and all(group.get("name") in valid_names for group in previous_groups):
+            return RuleGroupMutation(changes, (), diagnostics)
 
         for key in _RULE_GROUP_LIST_CONFIG_KEYS:
             original = await self._configuration.async_get_for_update(key)
             list_updated = _map_rule_group_names(
-                original, previous_name, current_name, valid_names
+                original, group_name_mapping, valid_names
             )
             if list_updated != (original or []):
                 list_payload = list[JsonData](list_updated)
@@ -499,7 +651,7 @@ class AsyncRuleGroupMutationService:
         for key in _RULE_GROUP_DEFAULT_CONFIG_KEYS:
             original = await self._configuration.async_get_for_update(key)
             default_updated = _rewrite_default_config(
-                original, previous_name, current_name, valid_names
+                original, group_name_mapping, valid_names
             )
             if default_updated != (original or {}):
                 await self._configuration.async_stage_set(key, default_updated)
@@ -510,7 +662,7 @@ class AsyncRuleGroupMutationService:
         for subscription in subscriptions:
             original = list(subscription.filter_groups or [])
             updated = _map_rule_group_names(
-                original, previous_name, current_name, valid_names
+                original, group_name_mapping, valid_names
             )
             if updated == original:
                 continue
@@ -519,13 +671,106 @@ class AsyncRuleGroupMutationService:
                 SubscriptionPatch({"filter_groups": list[JsonData](updated)}),
             )
             subscription_changes.append(_subscription_change(subscription, updated))
-        return RuleGroupMutation(changes, tuple(subscription_changes))
+        return RuleGroupMutation(changes, tuple(subscription_changes), diagnostics)
+
+
+@dataclass(slots=True)
+class FilterDiagnostics:
+    """
+    一次过滤的实际执行记录，资源下标始终指向调用方传入的列表。
+
+    :param groups: 按执行顺序选择的适用组，供明细中的组下标定位
+    :param levels: 宿主引擎实际执行的档位和条件，旧扩展不提供时为空
+    :param has_candidates: 宿主是否返回了候选，None 表示宿主尚未执行成功
+    :ivar _dispatched: 此作用域是否已进入过一次链调度，防止插件的嵌套调用串写
+    """
+
+    groups: list[FilterRuleGroup] = field(default_factory=list)
+    levels: list["FilterLevel"] = field(default_factory=list)
+    has_candidates: Optional[bool] = None
+    _dispatched: bool = field(default=False, init=False, repr=False)
+
+    @property
+    def completed(self) -> bool:
+        """
+        宿主正常结束即算完成，包含过滤后候选为空和无适用组的情形。
+        """
+        return self.has_candidates is not None
+
+
+_filter_diagnostics: ContextVar[Optional[FilterDiagnostics]] = ContextVar("filter_diagnostics", default=None)
+_rule_group_snapshot: ContextVar[Optional[FilterRuleGroup]] = ContextVar("rule_group_snapshot", default=None)
+
+
+@contextmanager
+def capture_filter_diagnostics(*, enabled: bool = True) -> Iterator[Optional[FilterDiagnostics]]:
+    """
+    为一次过滤创建明细容器，显式嵌套或异常退出时自动恢复外层记录。
+
+    :param enabled: 关闭时屏蔽外层收集器，省去本次明细分配
+    :yields: 过滤完成后可读取的诊断信息，关闭时为 None
+    """
+    diagnostics = FilterDiagnostics() if enabled else None
+    with _filter_diagnostics.set(diagnostics):
+        try:
+            yield diagnostics
+        finally:
+            # 调度器可能隔离了宿主异常，失败前已检查的部分档位不能当成完整结论。
+            if diagnostics is not None and not diagnostics.completed:
+                diagnostics.levels.clear()
+
+
+@contextmanager
+def filter_dispatch_scope() -> Iterator[None]:
+    """
+    由首个过滤调度使用当前收集器，插件重入需显式开启自己的诊断作用域。
+    """
+    diagnostics = _filter_diagnostics.get()
+    if diagnostics is not None and diagnostics._dispatched:
+        with _filter_diagnostics.set(None):
+            yield
+        return
+    if diagnostics is not None:
+        diagnostics._dispatched = True
+    yield
+
+
+def current_filter_levels() -> Optional[list["FilterLevel"]]:
+    """
+    返回当前调用的明细列表；普通调用和已完成的调用无需继续写入。
+    """
+    diagnostics = _filter_diagnostics.get()
+    return diagnostics.levels if diagnostics is not None and not diagnostics.completed else None
+
+
+def report_filter_result(groups: list[FilterRuleGroup], *, has_candidates: bool) -> None:
+    """
+    宿主成功返回时发布本次使用的组，供调用方区分正常透传、未命中和执行失败。
+
+    :param groups: 实际传给过滤引擎的规则组，顺序与明细中的组下标一致
+    :param has_candidates: 宿主过滤后是否有候选，独立于插件聚合结果和引擎的逐档记录能力
+    """
+    diagnostics = _filter_diagnostics.get()
+    if diagnostics is not None and not diagnostics.completed:
+        diagnostics.groups = groups
+        diagnostics.has_candidates = has_candidates
 
 
 class RuleHelper:
     """
     读取用户过滤规则配置，并按媒体上下文选择适用规则组。
     """
+
+    @staticmethod
+    @contextmanager
+    def use_rule_group_snapshot(group: FilterRuleGroup) -> Iterator[None]:
+        """
+        复用调用方已经读取的单组配置，保证响应与实际过滤使用同一版本。
+
+        :param group: 本次按名称查询的规则组，仅在请求同一单组时使用
+        """
+        with _rule_group_snapshot.set(group):
+            yield
 
     @staticmethod
     def get_rule_groups() -> List[FilterRuleGroup]:
@@ -562,7 +807,8 @@ class RuleHelper:
         :param group_names: 限定规则组名称；为空时检查全部配置规则组
         :return: 按传入 group_names 顺序（未传时按配置顺序）返回的适用规则组，分类不跨主媒体类型匹配
         """
-        rule_groups = self.get_rule_groups()
+        snapshot = _rule_group_snapshot.get()
+        rule_groups = [snapshot] if snapshot and group_names == [snapshot.name] else self.get_rule_groups()
         if group_names:
             groups_by_name = {group.name: group for group in rule_groups}
             rule_groups = [
@@ -570,6 +816,19 @@ class RuleHelper:
                 for name in dict.fromkeys(group_names)
                 if name in groups_by_name
             ]
+        return self.applicable_groups(media, rule_groups)
+
+    @staticmethod
+    def applicable_groups(
+        media: Optional[MediaInfo], rule_groups: Iterable[FilterRuleGroup],
+    ) -> list[FilterRuleGroup]:
+        """
+        对调用方已读取的规则组快照应用同一份分类策略，保留原有顺序。
+
+        :param media: 已识别的媒体；为空时只保留无限制的组
+        :param rule_groups: 正在过滤或测试的规则组
+        :return: 满足媒体类型及分类条件的规则组
+        """
         category_resolver = classification_category_resolver_snapshot()
         return [
             group
@@ -691,16 +950,19 @@ BUILTIN_RULE_SET: Dict[str, dict[str, Any]] = {
     "4K": {
         "include": [r"4k|2160p|x2160"],
         "exclude": [],
+        "conflict_groups": ["resolution"],
     },
     # 1080P 全高清分辨率
     "1080P": {
         "include": [r"1080[pi]|x1080"],
         "exclude": [],
+        "conflict_groups": ["resolution"],
     },
     # 720P 高清分辨率
     "720P": {
         "include": [r"720[pi]|x720"],
         "exclude": [],
+        "conflict_groups": ["resolution"],
     },
     # 中字
     "CNSUB": {

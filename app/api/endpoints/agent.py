@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import ValidationError
 from starlette.responses import Response as HttpResponse
 
-from app.adapters.web.security.access import verify_resource_token, verify_token
+from app.adapters.web.security.access import verify_token
 from app.agent.mcp import agent_mcp_manager
 from app.api.dependencies.agent import (
     AGENT_HISTORY_HEADER,
@@ -35,7 +35,7 @@ from app.api.dependencies.agent import (
     get_agent_history_version,
     is_agent_history_json_content_type,
 )
-from app.api.dependencies.auth import get_current_active_user
+from app.api.dependencies.auth import require_agent_access, require_agent_resource_access
 from app.api.presentation.sse import build_sse_response
 from app.api.principal import ApiPrincipal
 from app.api.response import (
@@ -54,6 +54,7 @@ from app.application.messaging.chat import (
     AgentHistoryPreconditionRequiredError,
     AgentHistorySessionMetadata,
     AgentHistorySnapshot,
+    AgentHistoryVersion,
     WebAgentHistoryTurnContext,
     agent_history_request_digest,
     get_configured_agent_chat_persistence,
@@ -64,13 +65,8 @@ from app.domain.chat import normalize_display_timestamps
 from app.runtime.events import eventmanager
 from app.runtime.localization import LocaleHelper
 from app.runtime.log import logger
-from app.schemas.agent import AgentChatDisplaySaveRequest as _SchemaAgentChatDisplaySaveRequest
-from app.schemas.agent import AgentChatSessionDetail as _SchemaAgentChatSessionDetail
-from app.schemas.agent import AgentChatSessionSummary as _SchemaAgentChatSessionSummary
-from app.schemas.agent import AgentChatUploadAttachment as _SchemaAgentChatUploadAttachment
-from app.schemas.agent import AgentCommandRunData as _SchemaAgentCommandRunData
-from app.schemas.agent import AgentCommandRunRequest as _SchemaAgentCommandRunRequest
 from app.schemas.agent import (
+    AgentChannelHistorySource,
     AgentHistoryAcceptedReceipt,
     AgentHistoryCallbackRequest,
     AgentHistoryCapabilities,
@@ -89,6 +85,12 @@ from app.schemas.agent import (
     AgentHistoryTurnReceipt,
     AgentHistoryUnknownReceipt,
 )
+from app.schemas.agent import AgentChatDisplaySaveRequest as _SchemaAgentChatDisplaySaveRequest
+from app.schemas.agent import AgentChatSessionDetail as _SchemaAgentChatSessionDetail
+from app.schemas.agent import AgentChatSessionSummary as _SchemaAgentChatSessionSummary
+from app.schemas.agent import AgentChatUploadAttachment as _SchemaAgentChatUploadAttachment
+from app.schemas.agent import AgentCommandRunData as _SchemaAgentCommandRunData
+from app.schemas.agent import AgentCommandRunRequest as _SchemaAgentCommandRunRequest
 from app.schemas.agent import AgentMcpServerListData as _SchemaAgentMcpServerListData
 from app.schemas.agent import AgentMcpServersSaveRequest as _SchemaAgentMcpServersSaveRequest
 from app.schemas.agent import AgentMcpServerTestRequest as _SchemaAgentMcpServerTestRequest
@@ -225,7 +227,7 @@ def _command_user_id(
     response_model=_SchemaResponse[_SchemaAgentMcpServerListData],
 )
 async def list_agent_mcp_servers(
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
 ) -> _SchemaResponse[dict[str, object]]:
     """
     查询 Agent 外部 MCP 服务器配置。
@@ -250,7 +252,7 @@ async def list_agent_mcp_servers(
 )
 async def save_agent_mcp_servers(
     request: _SchemaAgentMcpServersSaveRequest,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
 ) -> _SchemaResponse[None]:
     """
     保存 Agent 外部 MCP 服务器配置。
@@ -270,7 +272,7 @@ async def save_agent_mcp_servers(
 )
 async def test_agent_mcp_server(
     request: _SchemaAgentMcpServerTestRequest,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
 ) -> _SchemaResponse[dict[str, object]]:
     """
     测试 Agent 外部 MCP 服务器连接并读取工具列表。
@@ -333,7 +335,7 @@ def _build_web_agent_sse(
 )
 async def download_web_agent_file(
     file_id: str,
-    token_payload: _SchemaTokenPayload = Depends(verify_resource_token),
+    token_payload: _SchemaTokenPayload = Depends(require_agent_resource_access),
 ) -> FileResponse:
     """
     下载当前用户仍在有效期内的智能助手附件。
@@ -366,7 +368,7 @@ async def download_web_agent_file(
 async def upload_web_agent_file(
     file: UploadFile = File(...),
     session_id: Optional[str] = Form(None),
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     service: AgentChatService = Depends(get_agent_chat_service),
 ) -> _SchemaResponse[dict[str, object]]:
     """
@@ -455,7 +457,7 @@ async def web_agent_callback(
         Union[_SchemaAgentWebChoiceRequest, AgentHistoryCallbackRequest],
         Depends(_get_agent_history_callback_request),
     ],
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     persistence: AgentChatPersistenceService = Depends(get_agent_chat_persistence),
     history_version: int = Depends(get_agent_history_version),
 ) -> _SchemaResponse[Any]:
@@ -592,7 +594,7 @@ async def _handle_web_agent_callback_v2(
     response_model=_SchemaResponse[list[_SchemaAgentWebCommandInfo]],
 )
 async def list_web_agent_commands(
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> _SchemaResponse[list[dict[str, object]]]:
@@ -618,7 +620,7 @@ async def list_web_agent_commands(
 )
 async def run_agent_command(
     payload: _SchemaAgentCommandRunRequest,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     token_data: _SchemaTokenPayload = Depends(verify_token),
     agent_channel: Optional[str] = Header(None, alias="X-MoviePilot-Agent-Channel"),
     agent_source: Optional[str] = Header(None, alias="X-MoviePilot-Agent-Source"),
@@ -657,7 +659,7 @@ async def run_agent_command(
     response_model=_SchemaResponse[list[_SchemaAgentChatSessionSummary]],
 )
 async def list_agent_chat_sessions(
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     service: AgentChatService = Depends(get_agent_chat_service),
     page: Annotated[int, Query(ge=1, description="从 1 开始的结果页码。")] = 1,
     count: Annotated[int, Query(ge=1, description="当前页最多返回的记录数。")] = 30,
@@ -685,7 +687,7 @@ async def list_agent_chat_sessions(
     response_model=_SchemaResponse[AgentHistoryCapabilities],
 )
 async def get_agent_chat_history_capabilities(
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     capabilities: AgentHistoryCapabilities = Depends(get_agent_history_capabilities),
 ) -> _SchemaResponse[AgentHistoryCapabilities]:
     """
@@ -802,6 +804,46 @@ def _history_requested_ids(values: Optional[list[str]]) -> tuple[str, ...]:
         raise RequestValidationError(issues) from error
 
 
+def _is_channel_history(channel: Optional[str]) -> bool:
+    """
+    识别消息渠道和扩展平台，排除 Web 对话和只有推送能力的目标。
+
+    :param channel: 已授权快照的渠道值
+    :return: 是否可以作为接续来源
+    """
+    try:
+        return NotificationChannel(channel) not in {
+            NotificationChannel.WebAgent, NotificationChannel.WebPush, NotificationChannel.AppPush,
+        }
+    except ValueError:
+        return False
+
+
+async def _channel_history_version(
+    source: AgentChannelHistorySource, current_user: ApiPrincipal, persistence: AgentChatPersistenceService,
+) -> AgentHistoryVersion:
+    """
+    只允许能跨主体查看历史的管理员接续渠道对话，外部发送者编号与登录账号编号不互认。
+
+    :param source: 用户看到的原渠道快照定位信息
+    :param current_user: 登录主体验证结果
+    :param persistence: 只读渠道快照端口
+    :return: 由服务端确定行身份与归属的精确版本
+    :raises PermissionError: 来源不存在、不是消息渠道或当前用户无权接续
+    :raises AgentHistoryConflictError: 读取之后来源已更新或仍在执行
+    """
+    if not current_user.is_superuser:
+        raise PermissionError("会话不存在或无权操作")
+    snapshot = await persistence.async_view_history_session(session_id=source.session_id)
+    if snapshot is None or not _is_channel_history(snapshot.summary.channel):
+        raise PermissionError("会话不存在或无权操作")
+    version = snapshot.version
+    if (source.display_epoch != version.epoch or source.display_revision != str(version.revision)
+            or _history_processing(version.session_id, version.user_id or "", frozenset(), version.epoch)):
+        raise AgentHistoryConflictError("渠道历史已变化或正在处理")
+    return version
+
+
 @router.post(
     "/sessions/prepare",
     summary="显式准备版本化 Agent 会话",
@@ -809,7 +851,7 @@ def _history_requested_ids(values: Optional[list[str]]) -> tuple[str, ...]:
 )
 async def prepare_agent_chat_history(
     payload: AgentHistoryPrepareRequest,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     service: AgentChatService = Depends(get_agent_chat_service),
     persistence: AgentChatPersistenceService = Depends(get_agent_chat_persistence),
     history_version: int = Depends(get_agent_history_version),
@@ -817,7 +859,7 @@ async def prepare_agent_chat_history(
     """
     显式准备规范会话，metadata 与保护实例在同一事务写入。
 
-    :param payload: 只包含原始种子或规范会话身份的严格请求
+    :param payload: 原始种子或规范会话身份，可选接续的渠道快照版本
     :param current_user: 可信账号主体，管理员读取权不提供认领资格
     :param service: 仅用于规范身份和已有归属检查的查询服务
     :param persistence: 共享 worker 上的原子历史端口
@@ -831,10 +873,14 @@ async def prepare_agent_chat_history(
             current_user, payload.session_id, service,
         )
         existing = await service.get(session_id)
-        if existing is not None and existing.user_id != str(current_user.id):
+        if existing is not None and (existing.user_id != str(current_user.id) or
+                                     (existing.channel and existing.channel != NotificationChannel.WebAgent.value)):
             raise PermissionError("会话不存在或无权操作")
+        source_version = None
+        if payload.continue_from is not None:
+            source_version = await _channel_history_version(payload.continue_from, current_user, persistence)
         snapshot = await persistence.async_prepare_history(
-            session_id=session_id, user_id=str(current_user.id),
+            session_id=session_id, user_id=str(current_user.id), continue_from=source_version,
             metadata=AgentHistorySessionMetadata(
                 client_session_id=payload.session_id, username=current_user.name,
                 channel=NotificationChannel.WebAgent.value, source=web_agent_application.WEB_AGENT_SOURCE,
@@ -855,7 +901,8 @@ async def prepare_agent_chat_history(
 )
 async def get_agent_chat_session(
     session_id: str,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    response: HttpResponse,
+    current_user: ApiPrincipal = Depends(require_agent_access),
     service: AgentChatService = Depends(get_agent_chat_service),
     persistence: AgentChatPersistenceService = Depends(get_agent_chat_persistence),
     history_version: int = Depends(get_agent_history_version),
@@ -869,6 +916,7 @@ async def get_agent_chat_session(
     :param session_id: Agent 会话 ID
     :param current_user: 当前登录用户
     :param service: Agent 会话应用服务
+    :param response: 用独立响应头声明当前快照允许接续，兼容严格解析旧详情的客户端
     :param persistence: 在共享 worker 上读取同行版本、消息和回执的端口
     :param history_version: 经显式协商及部署能力校验的协议版本
     :param client_turn_id: 原始有序查询参数；版本 2 只接受最多一百个不同规范 UUID
@@ -890,7 +938,11 @@ async def get_agent_chat_session(
             raise HTTPException(status_code=409, detail="会话历史已变化，请重新读取") from error
         if snapshot is None:
             raise HTTPException(status_code=404, detail="会话不存在或无权访问")
-        return _SchemaResponse(success=True, data=_history_detail(snapshot, requested, before))
+        detail = _history_detail(snapshot, requested, before)
+        if (current_user.is_superuser and not detail.is_processing and _is_channel_history(detail.channel)
+                and any(row.role in ("user", "assistant") and row.content.strip() for row in detail.messages)):
+            response.headers["X-MoviePilot-Agent-Continue"] = "1"
+        return _SchemaResponse(success=True, data=detail)
     if isinstance(client_turn_id, list) and client_turn_id:
         raise HTTPException(status_code=400, detail="输入回执查询必须显式协商版本 2")
     chat = await web_agent_application.get_accessible_agent_chat(service, session_id, current_user)
@@ -935,7 +987,7 @@ async def get_agent_chat_session(
 async def save_agent_chat_display(
     session_id: str,
     payload: Union[_SchemaAgentChatDisplaySaveRequest, AgentHistoryDisplaySaveRequest] = Depends(get_agent_history_display_request),
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     service: AgentChatService = Depends(get_agent_chat_service),
     persistence: AgentChatPersistenceService = Depends(get_agent_chat_persistence),
     history_version: int = Depends(get_agent_history_version),
@@ -1009,7 +1061,7 @@ async def save_agent_chat_display(
 )
 async def delete_agent_chat_session(
     session_id: str,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     service: AgentChatService = Depends(get_agent_chat_service),
 ) -> _SchemaResponse[None]:
     """
@@ -1034,7 +1086,7 @@ async def delete_agent_chat_session(
 )
 async def stop_web_agent_session_task(
     session_id: str,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     service: AgentChatService = Depends(get_agent_chat_service),
 ) -> _SchemaResponse[dict[str, bool]]:
     """
@@ -1171,7 +1223,7 @@ def _build_replayed_turn_sse(
 async def _web_agent_stream_impl(
     payload: Union[_SchemaAgentWebChatRequest, AgentHistoryStreamRequest],
     request: Request,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     service: Optional[AgentChatService] = None,
     persistence: Optional[AgentChatPersistenceService] = None,
     history_turn: Optional[WebAgentHistoryTurnContext] = None,
@@ -1380,7 +1432,7 @@ async def web_agent_stream(
         Depends(_get_agent_history_stream_request),
     ],
     request: Request,
-    current_user: ApiPrincipal = Depends(get_current_active_user),
+    current_user: ApiPrincipal = Depends(require_agent_access),
     persistence: AgentChatPersistenceService = Depends(get_agent_chat_persistence),
     history_version: int = Depends(get_agent_history_version),
 ) -> StreamingResponse:

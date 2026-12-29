@@ -625,8 +625,6 @@ class ImageHelper(metaclass=Singleton):
         if not content:
             return None
         try:
-            # 与图片内容校验一起加载，确保精简构建也能处理 AVIF。
-            import pillow_avif  # noqa: F401  # pylint: disable=unused-import
             from PIL import Image
 
             with Image.open(io.BytesIO(content)) as image:
@@ -993,9 +991,18 @@ class ImageHelper(metaclass=Singleton):
             except Exception as error:
                 logger.debug(f"GitHub 图片镜像请求失败：{type(error).__name__}")
         if result is None:
-            result = self._fetched_image(request, self._fetch_image_response(
+            response = self._fetch_image_response(
                 transport, request, options, redirect_validator,
-            ))
+            )
+            result = self._fetched_image(request, response)
+            if result is None and proxy is False and response is None:
+                # 仅直连网络层失败（非安全拦截/非图片）时回退系统代理重试一次，
+                # 解决需代理访问的外网图片（如 TMDB）加载失败问题。
+                retry_options = ImageHelper._get_request_params(request.url, True, cookies)
+                if retry_options.get("proxies"):
+                    result = self._fetched_image(request, self._fetch_image_response(
+                        transport, request, retry_options, redirect_validator,
+                    ))
         if result is None:
             return None
         if request.use_cache:
@@ -1057,9 +1064,18 @@ class ImageHelper(metaclass=Singleton):
             except Exception as error:
                 logger.debug(f"GitHub 图片镜像请求失败：{type(error).__name__}")
         if result is None:
-            result = self._fetched_image(request, await self._async_fetch_image_response(
+            response = await self._async_fetch_image_response(
                 transport, request, options, redirect_validator,
-            ))
+            )
+            result = self._fetched_image(request, response)
+            if result is None and proxy is False and response is None:
+                # 仅直连网络层失败（非安全拦截/非图片）时回退系统代理重试一次，
+                # 解决需代理访问的外网图片（如 TMDB）加载失败问题。
+                retry_options = ImageHelper._get_request_params(request.url, True, cookies)
+                if retry_options.get("proxies"):
+                    result = self._fetched_image(request, await self._async_fetch_image_response(
+                        transport, request, retry_options, redirect_validator,
+                    ))
         if result is None:
             return None
         if request.use_cache:

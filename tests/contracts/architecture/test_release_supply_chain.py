@@ -16,8 +16,6 @@ ROOT = Path(__file__).resolve().parents[3]
 DOCKERFILE = ROOT / "docker" / "Dockerfile"
 RELEASE_WORKFLOW = ROOT / ".github" / "workflows" / "build-v3.yml"
 BETA_WORKFLOW = ROOT / ".github" / "workflows" / "beta.yml"
-PR_AGENT_WORKFLOW = ROOT / ".github" / "workflows" / "pr-agent.yml"
-CODEX_EVENT_WORKFLOW = ROOT / ".github" / "workflows" / "moviepilot-codex-events.yml"
 WORKFLOW_ROOT = ROOT / ".github" / "workflows"
 
 ALLOWED_ACTION_REFS = {
@@ -307,6 +305,44 @@ def test_release_scans_both_architectures_before_registry_login_and_publish() ->
         assert f"scope={scope}" in publish_cache
 
 
+def test_release_publishes_gzip_images_directly_without_global_tags() -> None:
+    """正式版与 Beta 都直接发布双架构 gzip 镜像，并用 outputs 指定各导出器的镜像名。
+
+    正式版沿用 fork 拆分后的四 job 拓扑：候选镜像在 validate 中构建扫描，publish 负责
+    以 gzip level 9 重新导出并发布；Beta 仍是单一 Docker-build job。
+    """
+    workflow = _load_workflow()
+    beta = _load_workflow(BETA_WORKFLOW)
+    for label, steps, writes_cache in (
+        ("release", workflow["jobs"]["publish"]["steps"], False),
+        ("beta", beta["jobs"]["Docker-build"]["steps"], True),
+    ):
+        builds = [step for step in steps if step.get("uses") == "docker/build-push-action@v7"]
+        assert len(builds) == 2, label
+        for step in builds:
+            config = step["with"]
+            assert config["push"] is True
+            assert config["pull"] is True
+            assert set(config["platforms"].split()) == {"linux/amd64", "linux/arm64/v8"}
+            # 镜像名称由当前运行时的元数据生成，避免全局 tags 覆盖导出器中的名称。
+            assert "tags" not in config
+            source = "meta_ft" if "MOVIEPILOT_PYTHON_VARIANT=free-threaded" in config["build-args"] else "meta"
+            tags = f"fromJSON(steps.{source}.outputs.json).tags"
+            outputs = config["outputs"].strip().splitlines()
+            assert len(outputs) == 1
+            assert f"join({tags}, ',')" in outputs[0]
+            assert "compression=gzip," in outputs[0]
+            assert "compression-level=9,force-compression=true" in outputs[0]
+            assert "zstd" not in outputs[0]
+            if writes_cache:
+                assert "cache-to" in config
+            else:
+                # 正式版 publish 复用 validate 写入的候选缓存，不重复写缓存。
+                assert "cache-from" in config
+        # 扫描由 validate 在登录前完成，publish 不再自行调用 Trivy。
+        assert all("trivy" not in step.get("uses", "") for step in steps)
+
+
 def test_workflows_follow_maintained_action_channels() -> None:
     """
     官方工具使用批准的稳定引用，不引入未知来源或手工 commit SHA。
@@ -332,25 +368,6 @@ def test_all_workflows_are_valid_yaml() -> None:
         workflow = _load_workflow(workflow_path)
         assert isinstance(workflow, dict), workflow_path
         assert isinstance(workflow.get("jobs"), dict), workflow_path
-
-
-def test_codex_event_intake_replaces_legacy_pr_agent_trigger() -> None:
-    """
-    旧 PR-Agent 仅保留手工入口，Issue/PR 自动分析统一交给 Codex 事件桥。
-    """
-    legacy_workflow = _load_workflow(PR_AGENT_WORKFLOW)
-    assert set(legacy_workflow["on"]) == {"workflow_dispatch"}
-
-    workflow = _load_workflow(CODEX_EVENT_WORKFLOW)
-    assert "issues" in workflow["on"]
-    assert "pull_request_target" in workflow["on"]
-    assert workflow["permissions"] == {"actions": "write", "contents": "read"}
-    steps = workflow["jobs"]["dispatch"]["steps"]
-    assert len(steps) == 1
-    dispatch_step = steps[0]
-    assert "gh workflow run" in dispatch_step["run"]
-    assert "OPENAI_API_KEY" not in dispatch_step["run"]
-    assert "TELEGRAM_BOT_TOKEN" not in dispatch_step["run"]
 
 
 def test_release_uses_github_cli_for_tag_and_release_lifecycle() -> None:
@@ -475,7 +492,7 @@ def test_dependency_compat_checks_minimum_uv_version() -> None:
 
 def test_publish_refreshes_base_and_preserves_build_cache() -> None:
     """
-    直接发布时拉取基础镜像，同时读写双架构构建缓存。
+    publish 直接发布时拉取最新基础镜像，并复用 validate 已写入的候选构建缓存。
     """
     workflow = _load_workflow()
 
@@ -484,7 +501,7 @@ def test_publish_refreshes_base_and_preserves_build_cache() -> None:
 
     assert workflow["on"]["workflow_dispatch"] is None
     assert publish["push"] is True
-    assert publish["pull"] is False
+    assert publish["pull"] is True
     assert "scope=moviepilot-v3-standard-docker-amd64" in publish["cache-from"]
 
 
@@ -519,6 +536,9 @@ def test_release_gate_only_publishes_changed_versions(tmp_path: Path) -> None:
     output_file = tmp_path / "output"
 
     def detect(event_name: str, content: str) -> str:
+        """
+        用指定事件和版本文件运行发布门禁，返回工作流输出。
+        """
         version_file.write_text(content, encoding="utf-8")
         output_file.write_text("", encoding="utf-8")
         subprocess.run(

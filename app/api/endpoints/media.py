@@ -14,9 +14,11 @@ from app.api.context import get_classification_runtime
 from app.api.dependencies.auth import (
     get_current_active_user,
     get_current_active_user_async,
+    require_operation_token,
     require_web_operation,
 )
 from app.api.dependencies.history import get_media_status_service
+from app.api.dependencies.locallibrary import member_candidates, member_token
 from app.api.principal import ApiPrincipal
 from app.api.response import (
     CompatibleCountParam,
@@ -137,6 +139,7 @@ async def media_status(
         username=None if current_user.is_superuser else current_user.name,
         owner_identity=None if current_user.is_superuser else getattr(current_user, "notification_identity", None),
         cached_mappings=port.cached_mappings if port is not None else None,
+        local_candidates=lambda ids, titles: member_candidates(member_token(current_user), ids, titles),
     )
 
 
@@ -368,7 +371,7 @@ async def recognize(
     subtitle: Optional[str] = None,
     custom_words: Optional[str] = None,
     media_source: Optional[MediaSource] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("media.recognize")),
 ) -> Any:
     """
     根据标题、副标题识别媒体信息
@@ -415,7 +418,7 @@ async def recognize2(
 async def recognize_file(
     path: str,
     media_source: Optional[MediaSource] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("media.recognize_file")),
 ) -> Any:
     """
     根据文件路径识别媒体信息，影视与音乐统一走媒体链路径识别入口
@@ -456,7 +459,7 @@ async def search(
     count: int = 8,
     media_source: MediaSourceQuery = (),
     music_type: Optional[MusicEntityType] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("media.search", "media.person.search")),
 ) -> Any:
     """
     模糊搜索媒体、合集、影视人物、音乐艺术家或音乐信息列表。
@@ -523,7 +526,9 @@ async def search(
     response_model=list[_SchemaMediaSourceInfo],
 )
 def source(
-    _: _SchemaTokenPayload = Depends(verify_token), page: CompatiblePageParam = None, count: CompatibleCountParam = None
+    _: _SchemaTokenPayload = Depends(require_operation_token("media.sources")),
+    page: CompatiblePageParam = None,
+    count: CompatibleCountParam = None,
 ) -> list[_SchemaMediaSourceInfo]:
     """
     返回内置及启用插件注册的媒体数据源，供前端统一构造来源选项。
@@ -708,7 +713,7 @@ async def category(
 )
 async def group_seasons(
     episode_group: str,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("media.episode_group.seasons")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
@@ -737,7 +742,7 @@ async def group_seasons(
 )
 async def groups(
     tmdbid: int,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("media.episode_groups")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
@@ -767,7 +772,7 @@ async def seasons(
     title: Optional[str] = None,
     year: Optional[str] = None,
     season: Optional[int] = None,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("media.seasons")),
     page: CompatiblePageParam = None,
     count: CompatibleCountParam = None,
 ) -> Any:
@@ -835,7 +840,7 @@ async def detail(
     media_id: str,
     media_source: MediaSource,
     type_name: str,
-    _: _SchemaTokenPayload = Depends(verify_token),
+    _: _SchemaTokenPayload = Depends(require_operation_token("media.detail")),
 ) -> Any:
     """
     根据媒体来源和原生 ID 查询影视或音乐信息

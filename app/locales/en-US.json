@@ -25,6 +25,10 @@
         "name": "Emby",
         "description": "Media-server adapter that synchronizes Emby libraries and runs refresh or playback actions."
       },
+      "LocalMediaModule": {
+        "name": "Local Media Library",
+        "description": "Built-in local media library for browsing, streaming, and resuming authorized server media folders."
+      },
       "FanartModule": {
         "name": "Fanart",
         "description": "Adds Fanart.tv posters, backdrops, and artwork during media scraping."
@@ -405,6 +409,20 @@
     "无法访问 Wiki 插件仓库清单": "Unable to access the Wiki plugin repository list",
     "未在 Wiki 中识别到插件仓库地址": "No plugin repository URL was found in the Wiki",
     "未识别到媒体信息！": "Unable to recognize media information!",
+    "规则测试执行失败！": "Unable to run the rule test.",
+    "媒体类型或分类不适用": "The media type or category does not apply",
+    "规则不存在": "is undefined",
+    "命中 TMDB 条件": "matched the TMDB criteria",
+    "未命中包含条件": "did not match any inclusion pattern",
+    "命中排除条件": "matched an exclusion pattern",
+    "单集大小不在允许范围内": "failed the per-episode size limit",
+    "做种人数不足": "has too few seeders",
+    "做种人数超过上限": "exceeds the maximum seeder count",
+    "下载计费倍率不符": "has a different download factor",
+    "发布时长不足": "was published too recently",
+    "发布时长不在允许范围内": "is outside the allowed age range",
+    "命中": "matched",
+    "已命中": "already matched",
     "不符合过滤规则！": "Does not match the filter rules!",
     "测试目标不存在": "Test target does not exist",
     "测试目标发生了未授权跳转": "Test target performed an unauthorized redirect",
@@ -646,6 +664,7 @@
     "执行中": "running",
     "执行失败": "failed",
     "同步CookieCloud站点": "Sync CookieCloud Sites",
+    "正在检查本地媒体目录": "Checking local media folders",
     "同步媒体服务器": "Sync Media Servers",
     "订阅元数据更新": "Update Subscription Metadata",
     "订阅搜索补全": "Complete Subscription Search",
@@ -656,6 +675,7 @@
     "缓存清理": "Cache Cleanup",
     "数据表清理": "Data Table Cleanup",
     "用户认证检查": "User Authentication Check",
+    "本地媒体库索引": "Local Library Index",
     "公共定时服务": "Common Scheduled Service",
     "壁纸缓存": "Wallpaper Cache",
     "站点数据刷新": "Refresh Site Data",
@@ -791,7 +811,12 @@
     "整理存储身份快照必须包含字符串映射": "The storage identity snapshot must contain string mappings",
     "整理存储身份快照的身份与类型不完整": "The storage identity snapshot has incomplete identity and type mappings",
     "整理存储身份快照的首项或提供方关系无效": "The storage identity snapshot has an invalid primary instance or provider mapping",
-    "获取 Release 列表失败，请稍后重试": "Failed to get the Release list. Try again later"
+    "获取 Release 列表失败，请稍后重试": "Failed to get the Release list. Try again later",
+    "请先绑定具有删除权限的媒体服务器账号": "Please bind a media server account with delete permission first.",
+    "当前媒体服务器暂不支持删除操作": "The current media server does not support deleting items yet.",
+    "媒体服务器拒绝删除，请检查账号删除权限或服务器设置": "The media server rejected the deletion. Please check account delete permissions or server settings.",
+    "媒体服务器中未找到该条目": "The item was not found on the media server.",
+    "媒体服务器未确认删除，请检查账号权限与服务状态": "The media server did not confirm the deletion. Please check account permissions and server status."
   },
   "message_patterns": [
     {
@@ -1609,6 +1634,38 @@
     {
       "source": "媒体服务器 {name} 无可同步媒体库",
       "target": "Media server {name} has no libraries to sync"
+    },
+    {
+      "source": "分库 {index}/{total} · 已检查 {count} 个目录",
+      "target": "Library {index}/{total} · Folders checked: {count}"
+    },
+    {
+      "source": "{library} · 读取元数据（{done}/{total}）",
+      "target": "{library} · Reading metadata ({done}/{total})"
+    },
+    {
+      "source": "{library} · 整理条目（{done}/{total}）",
+      "target": "{library} · Indexing items ({done}/{total})"
+    },
+    {
+      "source": "正在扫描 {library}（{index}/{total}）",
+      "target": "Scanning {library} ({index}/{total})"
+    },
+    {
+      "source": "正在复核本地媒体库索引（共 {count} 部）",
+      "target": "Checking the local library index ({count} titles)"
+    },
+    {
+      "source": "本地媒体库同步完成，更新 {changed} 部，移除 {removed} 部，跳过 {skipped} 个分库，保留原索引",
+      "target": "Local library sync complete, {changed} updated, {removed} removed. Kept the previous index for {skipped} skipped libraries."
+    },
+    {
+      "source": "已扫描 {library}，共 {count} 部",
+      "target": "Scanned {library}, {count} items in total"
+    },
+    {
+      "source": "本地媒体库同步完成，更新 {changed} 部，移除 {removed} 部",
+      "target": "Local library sync complete, {changed} updated, {removed} removed"
     },
     {
       "source": "正在同步 {server} 媒体库 {library}（{finished}/{total}）",

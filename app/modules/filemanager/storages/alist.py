@@ -9,6 +9,7 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import Any, Callable, List, Optional
+from uuid import uuid4
 
 from app.adapters.network.http import RequestUtils
 from app.adapters.system.fileio import DropBehindReader, streaming_digests
@@ -19,13 +20,17 @@ from app.runtime.cache import cached
 from app.runtime.log import logger
 from app.runtime.settings import get_runtime_setting
 from app.runtime.stop import runtime_stop_state
-from app.schemas.exception import OperationInterrupted, StorageQueryError
+from app.schemas.exception import OperationInterrupted, StorageOperationUncertainError, StorageQueryError
 from app.schemas.file import FileItem as _SchemaFileItem
 from app.schemas.file import StorageUsage as _SchemaStorageUsage
 from app.schemas.types import StorageSchema
 
 # OpenList/AList 在 per_page<=0 时会退回后端默认 200，显式指定最大页大小避免大目录被截断。
 OPENLIST_MAX_LIST_PAGE_SIZE = 500
+# 不支持原生复制的驱动在 OpenList 内部排队中转，完成前不能移动副本或清理目录。
+OPENLIST_PRIVATE_TRANSFER_TIMEOUT_SECONDS = 15 * 60
+# 以秒计的查询间隔，避免对尚未完成的云盘复制连续发起请求。
+OPENLIST_PRIVATE_TRANSFER_POLL_SECONDS = 3
 
 
 class Alist(StorageBase, metaclass=Singleton):
@@ -217,6 +222,48 @@ class Alist(StorageBase, metaclass=Singleton):
         """
         return True if self.__generate_token() else False
 
+    def _list_page(self, path: str, password: Optional[str], page: int, per_page: int,
+                   refresh: bool) -> Optional[dict[str, Any]]:
+        """请求单页目录。传输或业务失败时通知调用方放弃此前各页，不能发布部分清单。"""
+        resp = RequestUtils(headers=self.__get_header_with_token()).post_res(
+            self.__get_api_url("/api/fs/list"),
+            json={"path": path, "password": password, "page": page, "per_page": per_page, "refresh": refresh},
+        )
+        if resp is None:
+            logger.warn(f"【OpenList】请求获取目录 {path} 的文件列表失败，无法连接alist服务")
+            return None
+        if resp.status_code != 200:
+            logger.warn(f"【OpenList】请求获取目录 {path} 的文件列表失败，状态码：{resp.status_code}")
+            return None
+        result = resp.json()
+        if result["code"] != 200:
+            logger.warn(f"【OpenList】获取目录 {path} 的文件列表失败，错误信息：{result['message']}")
+            return None
+        data = result.get("data")
+        return data if isinstance(data, dict) else None
+
+    @staticmethod
+    def _checked_total(page_data: dict[str, Any], expected: Optional[int]) -> int:
+        """要求各页总数一致，仅显式返回的空目录允许缺省内容为 null。"""
+        total = page_data.get("filtered_total")
+        if total is None:
+            total = page_data.get("total")
+        content = page_data.get("content")
+        if (type(total) is not int or total < 0 or (expected is not None and total != expected)
+                or "content" not in page_data or (content is not None and not isinstance(content, list))
+                or (total and not content)):
+            raise StorageQueryError("OpenList 分页总数无效或已变化")
+        return total
+
+    def list_strict(self, fileitem: _SchemaFileItem) -> List[_SchemaFileItem]:
+        """校验所有分页和子项总数，缺页时不交付不完整的目录清单。"""
+        if fileitem.type != "dir" or not fileitem.path:
+            raise StorageQueryError("OpenList 目录无效")
+        try:
+            return self.list(fileitem, strict=True)
+        except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
+            raise StorageQueryError("OpenList 目录查询失败") from exc
+
     def list(
         self,
         fileitem: _SchemaFileItem,
@@ -224,6 +271,7 @@ class Alist(StorageBase, metaclass=Singleton):
         page: int = 1,
         per_page: int = 0,
         refresh: bool = False,
+        *, strict: bool = False,
     ) -> List[_SchemaFileItem]:
         """
         列举文件或目录，可按服务端总数自动翻页。
@@ -234,6 +282,7 @@ class Alist(StorageBase, metaclass=Singleton):
         :param password: 可选路径访问密码
         :param page: 起始页码，从 1 开始
         :param per_page: 正数时只查一页；小于等于 0 时以每页 500 项自动翻页
+        :param strict: 在完整同步时核对所有分页结果
         :param refresh: 是否要求服务端刷新列表缓存
         :return: 文件项列表；HTTP 或业务错误返回空列表，之前成功页的结果也会丢弃
         """
@@ -245,41 +294,18 @@ class Alist(StorageBase, metaclass=Singleton):
                 return [item]
             return []
         items = []
+        expected: Optional[int] = None
         current_page = page
         auto_page = per_page <= 0
         effective_per_page = OPENLIST_MAX_LIST_PAGE_SIZE if auto_page else per_page
         while True:
-            resp = RequestUtils(headers=self.__get_header_with_token()).post_res(
-                self.__get_api_url("/api/fs/list"),
-                json={
-                    "path": fileitem.path,
-                    "password": password,
-                    "page": current_page,
-                    "per_page": effective_per_page,
-                    "refresh": refresh,
-                },
-            )
-
-            if resp is None:
-                logger.warn(
-                    f"【OpenList】请求获取目录 {fileitem.path} 的文件列表失败，无法连接alist服务"
-                )
+            page_data = self._list_page(fileitem.path, password, current_page, effective_per_page, refresh)
+            if page_data is None:
+                if strict:
+                    raise StorageQueryError("OpenList 未返回有效的目录分页")
                 return []
-            if resp.status_code != 200:
-                logger.warn(
-                    f"【OpenList】请求获取目录 {fileitem.path} 的文件列表失败，状态码：{resp.status_code}"
-                )
-                return []
-
-            result = resp.json()
-
-            if result["code"] != 200:
-                logger.warn(
-                    f"【OpenList】获取目录 {fileitem.path} 的文件列表失败，错误信息：{result['message']}"
-                )
-                return []
-
-            page_data = result["data"]
+            if strict:
+                expected = self._checked_total(page_data, expected)
             page_content = page_data.get("content") or []
             items.extend(
                 [
@@ -305,6 +331,15 @@ class Alist(StorageBase, metaclass=Singleton):
             total = page_data.get("filtered_total") or page_data.get("total") or 0
             pages_total = page_data.get("pages_total") or 0
             has_more = page_data.get("has_more")
+            if strict and expected is not None:
+                if len(items) > expected or (len(items) == expected and has_more is True):
+                    raise StorageQueryError("OpenList 目录项数量不一致")
+                if len(items) == expected:
+                    return items
+                if has_more is False or (pages_total and current_page >= pages_total):
+                    raise StorageQueryError("OpenList 目录分页缺失")
+                current_page += 1
+                continue
             if not page_content or len(items) >= total:
                 return items
             if has_more is False or (pages_total and current_page >= pages_total):
@@ -830,6 +865,128 @@ class Alist(StorageBase, metaclass=Singleton):
             return None
         return self.get_item(Path(fileitem.path))
 
+    def __request_transfer(
+            self, operation: str, source_dir: Path, target_dir: Path, name: str,
+            *, preserve_on_uncertain: bool = False,
+    ) -> bool:
+        """
+        提交单项复制或移动，请求中保留服务端的同名保护。
+
+        :param operation: OpenList 操作，copy 或 move
+        :param source_dir: 源目录
+        :param target_dir: 目标目录
+        :param name: 两端相同的文件名
+        :param preserve_on_uncertain: 私有目录传输需要区分拒绝与可能已被接收的请求
+        :return: 服务端是否接受请求，异步任务仍需核验实际落点
+        :raises StorageOperationUncertainError: 要求区分结果但服务端未提供明确回执
+        """
+        payload: dict[str, Any] = {
+            "src_dir": source_dir.as_posix(), "dst_dir": target_dir.as_posix(), "names": [name],
+        }
+        if preserve_on_uncertain:
+            payload["overwrite"] = False
+        resp = RequestUtils(headers=self.__get_header_with_token()).post_res(
+            self.__get_api_url(f"/api/fs/{operation}"), json=payload,
+        )
+        if resp is None:
+            message = "无法连接服务或请求超时"
+            code = None
+        elif resp.status_code != 200:
+            code = resp.status_code
+            message = f"状态码 {code}"
+        else:
+            try:
+                result = resp.json()
+                code, message = result["code"], result.get("message")
+            except (ValueError, KeyError, TypeError) as error:
+                code, message = None, f"无法解析响应：{error}"
+            if code == 200:
+                return True
+
+        diagnostic = f"【OpenList】{operation} {source_dir / name} 到 {target_dir} 失败：{message}"
+        if preserve_on_uncertain and not (isinstance(code, int) and 400 <= code < 500):
+            raise StorageOperationUncertainError(diagnostic)
+        logger.warn(diagnostic)
+        return False
+
+    def __wait_for_private_transfer_item(
+            self, target_path: Path, expected_size: int, source_path: str,
+            *, previous_path: Optional[Path] = None,
+    ) -> _SchemaFileItem:
+        """
+        等待私有目录复制或移动落地，并以实际文件大小核验回执。
+
+        :param target_path: 当前阶段应生成的远端文件路径
+        :param expected_size: 源文件的字节数
+        :param source_path: 用于检测整理停止请求的原始源路径
+        :param previous_path: 移动前的中转文件路径，完成后应不存在
+        :return: 严格查询确认的完整文件项
+        :raises StorageOperationUncertainError: 查询故障、取消或限时内未确认完整文件
+        """
+        deadline = time.monotonic() + OPENLIST_PRIVATE_TRANSFER_TIMEOUT_SECONDS
+        while not runtime_stop_state.consume_transfer_stop(source_path):
+            try:
+                item = self.get_item_strict(target_path)
+                if item is not None and item.type == "file" and item.size == expected_size:
+                    if previous_path is None or self.get_item_strict(previous_path) is None:
+                        return item
+            except (StorageQueryError, KeyError, TypeError, ValueError) as error:
+                raise StorageOperationUncertainError(f"无法核验 {target_path}：{error}") from error
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(OPENLIST_PRIVATE_TRANSFER_POLL_SECONDS, remaining))
+        raise StorageOperationUncertainError(f"未确认暂存文件 {target_path} 的完整性")
+
+    def __copy_via_private_directory(
+            self, source_path: str, source_name: str, source_size: int, target: Path,
+    ) -> Optional[_SchemaFileItem]:
+        """
+        在目标目录的独立子目录中按原名复制，改名后移到真正的目标路径。
+
+        :param source_path: 源文件路径，用于提交复制和检查停止请求
+        :param source_name: OpenList 复制时使用的源文件名
+        :param source_size: 核验完整副本所需的字节数
+        :param target: 最终交给调用方的完整路径
+        :return: 已核验的文件项，明确拒绝操作时返回 None
+        :raises StorageOperationUncertainError: 远端可能仍在写入，须保留子目录供复核
+        """
+        if self.get_item_strict(target) is not None:
+            return None
+        private_name = f"mp-copy-{uuid4().hex}"
+        work_dir = target.parent / private_name
+        folder = self.create_folder(
+            _SchemaFileItem(storage=self.storage, type="dir", path=target.parent.as_posix()),
+            private_name,
+        )
+        if folder is None:
+            return None
+        cleanup = True
+        try:
+            if not self.__request_transfer(
+                "copy", Path(source_path).parent, work_dir, source_name, preserve_on_uncertain=True,
+            ):
+                return None
+            copied = self.__wait_for_private_transfer_item(work_dir / source_name, source_size, source_path)
+            if not self.rename(copied, target.name) or self.get_item_strict(target) is not None:
+                return None
+            if not self.__request_transfer(
+                "move", work_dir, target.parent, target.name, preserve_on_uncertain=True,
+            ):
+                return None
+            return self.__wait_for_private_transfer_item(
+                target, source_size, source_path, previous_path=work_dir / target.name,
+            )
+        except StorageOperationUncertainError as error:
+            cleanup = False
+            raise StorageOperationUncertainError(f"【OpenList】保留中转目录 {work_dir}：{error}") from error
+        finally:
+            if cleanup:
+                try:
+                    self.delete(folder)
+                except (ValueError, KeyError, TypeError) as error:
+                    logger.warn(f"【OpenList】清理中转目录 {work_dir} 的响应无效：{error}")
+
     def copy(self, fileitem: _SchemaFileItem, path: Path, new_name: str, **_kwargs: Any) -> bool:
         """
         请求服务端复制，再尽力把目标改为新名称。
@@ -843,30 +1000,7 @@ class Alist(StorageBase, metaclass=Singleton):
         """
         if not fileitem.path or not fileitem.name:
             return False
-        resp = RequestUtils(headers=self.__get_header_with_token()).post_res(
-            self.__get_api_url("/api/fs/copy"),
-            json={
-                "src_dir": Path(fileitem.path).parent.as_posix(),
-                "dst_dir": path.as_posix(),
-                "names": [fileitem.name],
-            },
-        )
-        if resp is None:
-            logger.warn(
-                f"【OpenList】请求复制文件 {fileitem.path} 失败，无法连接alist服务"
-            )
-            return False
-        if resp.status_code != 200:
-            logger.warn(
-                f"【OpenList】请求复制文件 {fileitem.path} 失败，状态码：{resp.status_code}"
-            )
-            return False
-
-        result = resp.json()
-        if result["code"] != 200:
-            logger.warn(
-                f"【OpenList】复制文件 {fileitem.path} 失败，错误信息：{result['message']}"
-            )
+        if not self.__request_transfer("copy", Path(fileitem.path).parent, path, fileitem.name):
             return False
         if fileitem.name != new_name:
             new_item = self._delay_get_item(path / fileitem.name, refresh=True)
@@ -880,16 +1014,26 @@ class Alist(StorageBase, metaclass=Singleton):
         """
         复制并查询目标项，兼容远端元数据暂不可见。
 
+        OpenList 先按原名复制。改名复制若遇到原名占用，使用独立子目录以保留现有文件。
+
         :param fileitem: 源存储项
         :param path: 远端目标目录
         :param new_name: 目标文件名
         :return: 目标项；同名复制成功但暂不可见时按源元数据构造，改名无法确认时返回 None
+        :raises StorageQueryError: 无法确认原名或目标名的占用情况
+        :raises StorageOperationUncertainError: 中转结果未确认，不能重复写入
         """
         if not fileitem.path or not fileitem.name:
             return None
+        target_path = path / new_name
+        if (fileitem.type == "file" and fileitem.name != new_name
+                and self.get_item_strict(path / fileitem.name) is not None):
+            if fileitem.size is None:
+                logger.warn(f"【OpenList】缺少源文件 {fileitem.path} 的大小，无法核验中转副本")
+                return None
+            return self.__copy_via_private_directory(fileitem.path, fileitem.name, fileitem.size, target_path)
         if not self.copy(fileitem=fileitem, path=path, new_name=new_name):
             return None
-        target_path = path / new_name
         target_item = self._delay_get_item(target_path, refresh=True)
         if target_item:
             return target_item
@@ -916,32 +1060,7 @@ class Alist(StorageBase, metaclass=Singleton):
             return False
         if fileitem.name != new_name:
             self.rename(fileitem, new_name)
-        resp = RequestUtils(headers=self.__get_header_with_token()).post_res(
-            self.__get_api_url("/api/fs/move"),
-            json={
-                "src_dir": Path(fileitem.path).parent.as_posix(),
-                "dst_dir": path.as_posix(),
-                "names": [new_name],
-            },
-        )
-        if resp is None:
-            logger.warn(
-                f"【OpenList】请求移动文件 {fileitem.path} 失败，无法连接alist服务"
-            )
-            return False
-        if resp.status_code != 200:
-            logger.warn(
-                f"【OpenList】请求移动文件 {fileitem.path} 失败，状态码：{resp.status_code}"
-            )
-            return False
-
-        result = resp.json()
-        if result["code"] != 200:
-            logger.warn(
-                f"【OpenList】移动文件 {fileitem.path} 失败，错误信息：{result['message']}"
-            )
-            return False
-        return True
+        return self.__request_transfer("move", Path(fileitem.path).parent, path, new_name)
 
     def move_item(
             self, fileitem: _SchemaFileItem, path: Path, new_name: str

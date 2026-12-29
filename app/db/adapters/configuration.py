@@ -8,7 +8,7 @@ import copy
 from collections.abc import Callable
 from typing import Optional, Union
 
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session
 
@@ -17,6 +17,13 @@ from app.db.oper.userconfig import UserConfigOper
 from app.db.uow import SqlAlchemyUnitOfWork
 from app.schemas.common import JsonData
 from app.schemas.types import SystemConfigKey, UserConfigKey
+
+# 两份规则配置在行首次创建前也需要跨进程串行化，数字值是本功能固定锁域。
+_RULE_CONFIGURATION_ADVISORY_LOCK_KEY = int.from_bytes(b"MPRULES", "big")
+_RULE_CONFIGURATION_KEYS = frozenset({
+    SystemConfigKey.UserFilterRuleGroups,
+    SystemConfigKey.CustomFilterRules,
+})
 
 
 class SessionSystemConfigurationRepository:
@@ -51,6 +58,15 @@ class SessionSystemConfigurationRepository:
         同步锁定配置行并返回独立值副本。
         """
         session = self._sync_session()
+        if (
+            key in _RULE_CONFIGURATION_KEYS
+            and session.get_bind().dialect.name == "postgresql"
+        ):
+            # FOR UPDATE 不会锁定尚不存在的配置行，事务级 advisory lock 补齐首次插入竞争。
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(:lock_key)"),
+                {"lock_key": _RULE_CONFIGURATION_ADVISORY_LOCK_KEY},
+            )
         if session.get_bind().dialect.name == "sqlite":
             session.execute(update(SystemConfig).where(SystemConfig.key == key.value)
                             .values(id=SystemConfig.id).execution_options(synchronize_session=False))
@@ -67,6 +83,15 @@ class SessionSystemConfigurationRepository:
         异步锁定配置行并返回独立值副本。
         """
         session = self._async_session()
+        if (
+            key in _RULE_CONFIGURATION_KEYS
+            and session.get_bind().dialect.name == "postgresql"
+        ):
+            # 同步和异步入口共用数据库级锁，锁随调用方事务一并释放。
+            await session.execute(
+                text("SELECT pg_advisory_xact_lock(:lock_key)"),
+                {"lock_key": _RULE_CONFIGURATION_ADVISORY_LOCK_KEY},
+            )
         if session.get_bind().dialect.name == "sqlite":
             await session.execute(update(SystemConfig).where(SystemConfig.key == key.value)
                                   .values(id=SystemConfig.id).execution_options(synchronize_session=False))
@@ -144,6 +169,16 @@ class TransactionalUserConfigurationRepository:
         """
         return self._snapshot.get(username=username, key=key)
 
+    def get_many(self, username: str, keys: set[str]) -> dict[str, JsonData]:
+        """
+        在同一版本的配置快照中批量读取指定用户的配置，不读取其他用户或未请求的键。
+
+        :param username: 经过验证的本机用户名，空用户名不访问全局配置
+        :param keys: 待读取的完整配置键集合
+        :return: 存在的配置键及独立值副本，未命中返回空映射
+        """
+        return self._snapshot.get_many(username, keys) if username and keys else {}
+
     def set(
         self,
         username: str,
@@ -174,6 +209,28 @@ class TransactionalUserConfigurationRepository:
                     value,
                     deleted=deleted,
                 )
+            except Exception:
+                self.load_snapshot()
+                raise
+
+    def upsert_many(self, username: str, values: dict[str, JsonData]) -> None:
+        """
+        批量更新和单键写入共用写锁，提交失败回滚整批，发布失败从数据库恢复。
+
+        :param username: 本机用户名
+        :param values: 需要在同一事务内生效的非空配置
+        """
+        with self._snapshot.write_scope():
+            with self._session_factory() as session:
+                unit_of_work = SqlAlchemyUnitOfWork(session)
+                try:
+                    self._snapshot.stage_upserts(session, username, values)
+                    unit_of_work.commit()
+                except Exception:
+                    unit_of_work.rollback()
+                    raise
+            try:
+                self._snapshot.publish_many(username, values)
             except Exception:
                 self.load_snapshot()
                 raise

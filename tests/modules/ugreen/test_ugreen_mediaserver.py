@@ -2,6 +2,7 @@
 验证绿联媒体服务器的目录查询、登录和会话管理。
 """
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -300,8 +301,8 @@ def test_resolve_scan_type():
     assert resolve(scan_type=1) == 1
     assert resolve(scan_type=2) == 2
     assert resolve(scan_type=3) == 3
-    assert resolve(scan_mode="unknown") == 2
-    assert resolve() == 2
+    assert resolve(scan_mode="unknown") == 1
+    assert resolve() == 1
 
 
 def test_resolve_verify_ssl():
@@ -481,9 +482,13 @@ def test_media_service_supports_library_query_and_core_media_operations():
     assert resume is not None
     assert [item.item_id for item in resume] == ["movie-id", "episode-id"]
     assert resume[0].percent == 50.0
+    # 继续观看卡片使用背景图
+    assert resume[0].image is not None and "Backdrop" in resume[0].image
     latest = ugreen.get_latest(num=2)
     assert latest is not None
     assert [item.item_id for item in latest] == ["movie-id", "series-id"]
+    # 最新入库卡片使用竖版海报，即使条目存在背景图也优先 Primary
+    assert latest[0].image is not None and "Primary" in latest[0].image
     assert ugreen.get_latest_backdrops(num=1, remote=True) == [
         "https://play.example/emby/Items/movie-id/Images/Backdrop?api_key=media-token"
     ]
@@ -670,7 +675,7 @@ def test_load_library_paths_stops_at_last_page():
     paths = ugreen._Ugreen__load_library_paths()
 
     assert ugreen._api.pages == [1, 2, 3]
-    assert paths["3"] == "/library/3"
+    assert paths["3"] == ["/library/3"]
 
 
 def test_load_library_paths_respects_page_limit():
@@ -686,6 +691,278 @@ def test_load_library_paths_respects_page_limit():
     assert ugreen._api.calls == Ugreen.LIBRARY_PATH_PAGE_LIMIT
     assert len(paths) == Ugreen.LIBRARY_PATH_PAGE_LIMIT
     assert str(Ugreen.LIBRARY_PATH_PAGE_LIMIT) in paths
+
+
+class _MultiPathFolderApi:
+    """
+    模拟同一媒体库集合 ID 下挂载多个目录（本地盘、CIFS、115 网盘）的绿联接口。
+    """
+
+    @staticmethod
+    def poster_wall_get_folder(page: int, page_size: int = 100):
+        """
+        返回单页多目录数据，同一集合 ID 出现多条路径。
+        """
+        return {
+            "folder_arr": [
+                {"media_lib_set_id": 1, "path": "/volume2/xxx/电视剧"},
+                {"media_lib_set_id": 1, "path": "/volume4/3t/影视/mp/电视剧"},
+                {"media_lib_set_id": 1, "path": "/mnt/@remote/cifs/百度同步/电视剧"},
+                {"media_lib_set_id": 4, "path": "/mnt/@remote/open115/User2/电视剧"},
+                {"media_lib_set_id": 2, "path": "/volume2/xxx/电影"},
+                {"media_lib_set_id": 2, "path": "/volume4/3t/影视/mp/电影"},
+                {"media_lib_set_id": 2, "path": "/mnt/@remote/cifs/百度同步/电影"},
+            ],
+            "is_last_page": True,
+        }
+
+
+def test_load_library_paths_aggregates_multiple_paths_per_library():
+    """
+    同一媒体库集合的多目录按 ID 聚合为路径列表，不再互相覆盖。
+    """
+    ugreen = Ugreen.__new__(Ugreen)
+    ugreen._username = "tester"
+    ugreen._api = _MultiPathFolderApi()
+
+    paths = ugreen._Ugreen__load_library_paths()
+
+    assert paths["1"] == [
+        "/volume2/xxx/电视剧",
+        "/volume4/3t/影视/mp/电视剧",
+        "/mnt/@remote/cifs/百度同步/电视剧",
+    ]
+    assert paths["2"] == [
+        "/volume2/xxx/电影",
+        "/volume4/3t/影视/mp/电影",
+        "/mnt/@remote/cifs/百度同步/电影",
+    ]
+    assert paths["4"] == ["/mnt/@remote/open115/User2/电视剧"]
+
+
+def test_match_library_id_by_path_hits_local_path_of_multi_mount_library():
+    """
+    本地整理路径应命中多挂载库的本地目录，远程目录也能命中，未知路径不命中。
+    """
+    ugreen = Ugreen.__new__(Ugreen)
+    ugreen._username = "tester"
+    ugreen._api = _MultiPathFolderApi()
+    ugreen._library_paths = ugreen._Ugreen__load_library_paths()
+
+    assert ugreen._Ugreen__match_library_id_by_path(Path("/volume4/3t/影视/mp/电视剧")) == "1"
+    assert ugreen._Ugreen__match_library_id_by_path(Path("/mnt/@remote/open115/User2/电视剧")) == "4"
+    assert ugreen._Ugreen__match_library_id_by_path(Path("/other/unknown")) is None
+
+
+def test_refresh_library_by_items_defaults_to_new_and_modified_scan():
+    """
+    入库自动刷新默认采用「新添加和修改」扫描模式，避免遍历整个媒体库刷新无关条目时间戳。
+    """
+    from app.schemas.mediaserver import RefreshMediaItem
+
+    class _ScanApi(_MultiPathFolderApi):
+        token = "test-token"
+        scans: list[tuple[str, int]] = []
+
+        @staticmethod
+        def scan(media_lib_set_id, scan_type=1, op_type=2):
+            """
+            记录每次扫描的媒体库与模式。
+            """
+            _ScanApi.scans.append((str(media_lib_set_id), scan_type))
+            return True
+
+    _ScanApi.scans = []
+    ugreen = Ugreen.__new__(Ugreen)
+    ugreen._username = "tester"
+    ugreen._api = _ScanApi()
+    ugreen._connection_mode = Ugreen.INTERNAL_CONNECTION_MODE
+    ugreen._host = "http://127.0.0.1:9999"
+    ugreen._password = "test-password"
+    ugreen._userinfo = {"name": "tester"}
+    ugreen._libraries = {"1": {"name": "电视剧"}}
+    ugreen._library_paths = ugreen._Ugreen__load_library_paths()
+    ugreen._scan_type = Ugreen._Ugreen__resolve_scan_type()
+
+    target = Path("/volume4/3t/影视/mp/电视剧/国产剧/明日乐园 (2026)/Season 1/明日乐园.2026.S01E01.mkv")
+    result = ugreen.refresh_library_by_items([RefreshMediaItem(title="明日乐园", target_path=target)])
+
+    assert result is True
+    assert _ScanApi.scans == [("1", 1)]
+
+
+@pytest.mark.parametrize("scan_succeeds", [True, False])
+def test_refresh_library_by_items_never_escalates_to_root_scan(monkeypatch, scan_succeeds):
+    """
+    路径不匹配或局部扫描失败时只记录告警并返回 False，不扩大为全部媒体库扫描。
+    """
+    from app.schemas.mediaserver import RefreshMediaItem
+
+    class _ScanApi(_MultiPathFolderApi):
+        token = "test-token"
+        scans: list[str] = []
+        succeed = True
+
+        @staticmethod
+        def scan(media_lib_set_id, scan_type=1, op_type=2):
+            """
+            记录扫描目标并按用例控制成败。
+            """
+            _ScanApi.scans.append(str(media_lib_set_id))
+            return _ScanApi.succeed
+
+    _ScanApi.scans = []
+    _ScanApi.succeed = scan_succeeds
+    ugreen = Ugreen.__new__(Ugreen)
+    ugreen._username = "tester"
+    ugreen._api = _ScanApi()
+    ugreen._connection_mode = Ugreen.INTERNAL_CONNECTION_MODE
+    ugreen._host = "http://127.0.0.1:9999"
+    ugreen._password = "test-password"
+    ugreen._userinfo = {"name": "tester"}
+    ugreen._libraries = {"1": {"name": "电视剧"}, "2": {"name": "电影"}}
+    ugreen._library_paths = ugreen._Ugreen__load_library_paths()
+    ugreen._scan_type = Ugreen._Ugreen__resolve_scan_type()
+    root_calls = []
+    monkeypatch.setattr(ugreen, "refresh_root_library", lambda **_kwargs: root_calls.append(True))
+
+    # 路径无法匹配到任何媒体库
+    unmatched = Path("/other/unknown/episode.mkv")
+    assert ugreen.refresh_library_by_items([RefreshMediaItem(title="未知", target_path=unmatched)]) is False
+    assert root_calls == []
+    assert _ScanApi.scans == []
+
+    # 匹配到单个媒体库，但扫描失败
+    matched = Path("/volume4/3t/影视/mp/电视剧/国产剧/明日乐园 (2026)/Season 1/明日乐园.2026.S01E01.mkv")
+    result = ugreen.refresh_library_by_items([RefreshMediaItem(title="明日乐园", target_path=matched)])
+    assert result is scan_succeeds
+    assert root_calls == []
+    assert _ScanApi.scans == ["1"]
+
+
+def test_media_service_stream_url_uses_post_playback_info_direct_stream():
+    """
+    绿联媒体库服务应走 POST PlaybackInfo 返回的 DirectStreamUrl 并附加 api_key。
+    """
+    ugreen, media_api = _build_media_service()
+    calls = []
+
+    def _playback_info(path, method="GET", params=None, data=None, authenticated=True, log_http_failure=True):
+        """模拟绿联仅支持 POST PlaybackInfo 并返回多版本直链。"""
+        calls.append((path, method, data))
+        return {
+            "PlaySessionId": "82-play-session",
+            "MediaSources": [
+                {
+                    "Id": "file-2687",
+                    "DirectStreamUrl": "https://ugreen.example/emby/videos/82/stream.mp4?MediaSourceId=file-2687",
+                },
+                {
+                    "Id": "file-2817",
+                    "DirectStreamUrl": "https://ugreen.example/emby/videos/82/stream.mp4?MediaSourceId=file-2817",
+                },
+            ],
+        }
+
+    with patch.object(media_api, "_request", side_effect=_playback_info, create=True):
+        url = ugreen.get_stream_url("82", "Movie")
+        session = ugreen.prepare_playback_session("82")
+
+    assert calls[0][0] == "emby/Items/82/PlaybackInfo"
+    assert calls[0][1] == "POST"
+    assert calls[0][2]["IsPlayback"] is True
+    assert url == f"https://ugreen.example/emby/videos/82/stream.mp4?MediaSourceId=file-2687&api_key={media_api.token}"
+    assert session["play_session_id"] == "82-play-session"
+    assert session["media_source_id"] == "file-2687"
+
+
+def test_media_service_stream_url_respects_selected_media_source():
+    """
+    指定 media_source_id 时应返回对应版本的直链。
+    """
+    ugreen, media_api = _build_media_service()
+
+    def _playback_info(path, method="GET", params=None, data=None, authenticated=True, log_http_failure=True):
+        """返回两个可直连媒体源。"""
+        return {
+            "PlaySessionId": "82-play-session",
+            "MediaSources": [
+                {"Id": "file-2687", "DirectStreamUrl": "https://ugreen.example/emby/videos/82/stream.mp4?MediaSourceId=file-2687"},
+                {"Id": "file-2817", "DirectStreamUrl": "https://ugreen.example/emby/videos/82/stream.mp4?MediaSourceId=file-2817"},
+            ],
+        }
+
+    with patch.object(media_api, "_request", side_effect=_playback_info, create=True):
+        url = ugreen.get_stream_url("82", "Movie", media_source_id="file-2817")
+
+    assert url == f"https://ugreen.example/emby/videos/82/stream.mp4?MediaSourceId=file-2817&api_key={media_api.token}"
+
+
+def test_media_service_stream_url_returns_none_without_direct_source():
+    """
+    没有可用 DirectStreamUrl 或 PlaybackInfo 失败时返回 None。
+    """
+    ugreen, media_api = _build_media_service()
+
+    with patch.object(media_api, "_request", return_value=None, create=True):
+        assert ugreen.get_stream_url("82", "Movie") is None
+
+    with patch.object(media_api, "_request", return_value={"MediaSources": [{"Id": "file-2687"}]}, create=True):
+        assert ugreen.get_stream_url("82", "Movie") is None
+
+
+def test_media_service_browse_config_prepends_emby_prefix():
+    """
+    媒体库服务浏览配置的 host 应包含 /emby/ 前缀，供共享 embybrowse 正确拼 URL。
+    """
+    ugreen, _ = _build_media_service()
+
+    cfg = ugreen._media_service_browse_config()
+
+    assert cfg is not None
+    assert cfg.host == "https://nas.example:9443/emby/"
+    assert cfg.api_prefix == ""
+
+
+def test_media_service_browse_config_enables_local_sort():
+    """
+    绿联浏览配置应开启本地排序兜底，避免服务端忽略排序参数。
+    """
+    ugreen, _ = _build_media_service()
+
+    cfg = ugreen._media_service_browse_config()
+
+    assert cfg is not None
+    assert cfg.local_sort is True
+
+
+def test_media_service_latest_sorts_by_date_created_locally():
+    """
+    绿联忽略 SortBy/SortOrder，最新入库需多取候选集后按 DateCreated 本地倒序。
+    """
+    ugreen, media_api = _build_media_service()
+    calls: list[dict] = []
+
+    def _items(**kwargs: object) -> dict:
+        """返回绿联固定乱序的条目，DateCreated 与顺序无关。"""
+        calls.append(dict(kwargs))
+        return {
+            "Items": [
+                {"Id": "old", "Name": "老片", "Type": "Movie", "DateCreated": "2026-01-01T00:00:00Z"},
+                {"Id": "undated", "Name": "无日期", "Type": "Movie"},
+                {"Id": "newest", "Name": "最新", "Type": "Series", "DateCreated": "2026-12-21T15:24:29Z"},
+                {"Id": "middle", "Name": "中间", "Type": "Movie", "DateCreated": "2026-06-01T00:00:00Z"},
+            ],
+            "TotalRecordCount": 4,
+        }
+
+    with patch.object(media_api, "items", side_effect=_items):
+        latest = ugreen.get_latest(num=2)
+
+    assert calls[0]["limit"] >= 200
+    assert "DateCreated" in str(calls[0]["fields"])
+    assert latest is not None
+    assert [item.item_id for item in latest] == ["newest", "middle"]
 
 
 class _DashboardRepository:

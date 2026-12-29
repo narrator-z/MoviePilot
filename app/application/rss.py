@@ -129,6 +129,8 @@ class RssLinkRecipe:
     :param params: 获取链接时提交的表单字段
     :param render: 是否使用已注入的浏览器端口
     :param method: 页面读取方法；默认 POST 保持通用生成表单的既有行为
+    :param token_xpath: POST 前从生成页提取表单令牌的选择器；空字符串表示不需要
+    :param token_field: 令牌随表单提交时的字段名
     """
 
     url: str
@@ -136,6 +138,8 @@ class RssLinkRecipe:
     params: dict[str, Any]
     render: bool = False
     method: Literal["get", "post"] = "post"
+    token_xpath: str = ""
+    token_field: str = "_token"
 
 
 class RssSitePort(Protocol):
@@ -241,6 +245,11 @@ _RSS_HTML_TAG_RE = re.compile(r"<[^>]+>")
 _RSS_HTML_TAG_BADGE_RE = re.compile(
     r"""<span\b[^>]*class=["'](?:[^"']*[\s_-])?(?:tag|tags|label|labels|badge)(?:[\s_-][^"']*)?["'][^>]*>([^<]{1,40})</span>""",
     re.IGNORECASE,
+)
+# 指向影视资料站的链接，站点常以此输出评分来源徽章，文字仅为「TMDB」「豆瓣」等来源名。
+_RSS_MEDIA_LINK_RE = re.compile(
+    r"""<a\b[^>]*\bhref=["']https?://(?:[\w-]+\.)*(?:themoviedb\.org|douban\.com|imdb\.com|bgm\.tv|thetvdb\.com)[/"'][^>]*>.*?</a>""",
+    re.IGNORECASE | re.DOTALL,
 )
 _RSS_SUBTITLE_LINE_RE = re.compile(r"^\s*(?:副标题|副標題|subtitle)\s*[:：]\s*(.+)$", re.IGNORECASE | re.MULTILINE)
 _RSS_TAGS_LINE_RE = re.compile(r"^\s*(?:标签|標籤|tags?)\s*[:：]\s*(.+)$", re.IGNORECASE | re.MULTILINE)
@@ -389,6 +398,17 @@ def _is_rich_rss_description(raw_text: str) -> bool:
     return len(" ".join(non_empty_lines)) > _RSS_MAX_SUBTITLE_LENGTH
 
 
+def _has_only_media_links(raw_text: str) -> bool:
+    """
+    判断 RSS 描述是否只由影视资料站链接及分隔符组成，不含任何副标题正文。
+
+    :param raw_text: RSS 条目的原始描述文本
+    :return: 存在资料站链接且移除后没有剩余文字时为 True
+    """
+    remaining, count = _RSS_MEDIA_LINK_RE.subn(" ", raw_text)
+    return count > 0 and re.search(r"\w", html.unescape(_RSS_HTML_TAG_RE.sub(" ", remaining))) is None
+
+
 def _extract_description_metadata(
     raw_description: str,
     *,
@@ -410,6 +430,9 @@ def _extract_description_metadata(
         subtitle = _clean_rss_subtitle_text(subtitle_match.group(1)) if subtitle_match else None
         line_labels = _normalize_label_tokens(_RSS_TAGS_LINE_RE.findall(plain_lines))
         return subtitle, _normalize_label_tokens([badge_labels, line_labels])
+
+    if _has_only_media_links(raw_description):
+        return None, badge_labels
 
     subtitle = _clean_rss_subtitle_text(raw_description)
     if subtitle and title and subtitle == " ".join(title.split()):
@@ -683,6 +706,96 @@ class RssHelper:
         finally:
             del html
 
+    @staticmethod
+    def _extract_rss_token(html_text: str, xpath: str) -> str:
+        """
+        提取生成页表单里的防跨站令牌，供需要先 GET 再 POST 的站点提交。
+
+        :param html_text: 生成页面正文
+        :param xpath: 令牌选择器
+        :return: 第一个非空令牌；没有令牌时为空字符串
+        """
+        html = etree.HTML(html_text)
+        if html is None:
+            return ""
+        try:
+            for value in html.xpath(xpath):
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+            return ""
+        finally:
+            del html
+
+    def _rss_form_data(
+        self, http_port: RssHttpPort, recipe: RssLinkRecipe, url: str, cookie: str,
+        ua: str, proxy: Optional[dict[str, Any]], timeout: int,
+    ) -> Tuple[dict[str, Any], str]:
+        """
+        需要防跨站令牌时先读取生成页并提取令牌，再构造 POST 表单数据。
+        """
+        if not recipe.token_xpath:
+            return dict(recipe.params), ""
+        token_res = http_port.get(
+            url=recipe.url,
+            ua=ua,
+            headers={"Cookie": cookie},
+            proxies=proxy,
+            timeout=timeout,
+        )
+        if token_res is None:
+            return {}, f"获取RSS链接失败：无法连接 {url} "
+        if token_res.status_code != 200:
+            return {}, (f"获取 {url} RSS链接失败，错误码：{token_res.status_code}，"
+                        f"错误原因：{token_res.reason}")
+        token = self._extract_rss_token(token_res.text, recipe.token_xpath)
+        if not token:
+            return {}, f"获取RSS链接失败：{url}"
+        return {**recipe.params, recipe.token_field: token}, ""
+
+    def _fetch_rss_page(
+        self, http_port: RssHttpPort, browser_port: RssBrowserPort, recipe: RssLinkRecipe,
+        url: str, cookie: str, ua: str, proxy: bool, timeout: Optional[int], render: bool,
+    ) -> Tuple[Optional[str], str]:
+        """
+        按站点配方获取 RSS 生成页正文，统一处理渲染、GET、POST 和令牌提交。
+        """
+        if recipe.render or render:
+            return browser_port.render(
+                url=recipe.url,
+                cookie=cookie,
+                ua=ua,
+                proxies=get_chain_runtime_config_snapshot().proxy_server if proxy else None,
+                timeout=timeout or 60,
+            ), ""
+        proxies = get_chain_runtime_config_snapshot().proxy if proxy else None
+        if recipe.method == "get":
+            res = http_port.get(
+                url=recipe.url,
+                ua=ua,
+                headers={"Cookie": cookie},
+                proxies=proxies,
+                timeout=timeout or 30,
+            )
+        else:
+            data, message = self._rss_form_data(
+                http_port, recipe, url, cookie, ua, proxies, timeout or 30,
+            )
+            if message:
+                return None, message
+            res = http_port.post(
+                url=recipe.url,
+                data=data,
+                cookie=cookie,
+                ua=ua,
+                proxies=proxies,
+                timeout=timeout or 30,
+            )
+        if res is None:
+            return None, f"获取RSS链接失败：无法连接 {url} "
+        if res.status_code == 200:
+            return res.text, ""
+        return None, f"获取 {url} RSS链接失败，错误码：{res.status_code}，错误原因：{res.reason}"
+
     def get_rss_link(self, url: str, cookie: str, ua: str, proxy: bool = False,
                      timeout: Optional[int] = None, render: bool = False) -> Tuple[str, str]:
         """
@@ -698,39 +811,11 @@ class RssHelper:
         try:
             http_port, browser_port, _ = _require_rss_ports()
             recipe = _require_rss_site_port().get_site_rss_recipe(url)
-            if recipe.render or render:
-                html_text = browser_port.render(
-                    url=recipe.url,
-                    cookie=cookie,
-                    ua=ua,
-                    proxies=get_chain_runtime_config_snapshot().proxy_server if proxy else None,
-                    timeout=timeout or 60
-                )
-            else:
-                if recipe.method == "get":
-                    res = http_port.get(
-                        url=recipe.url,
-                        ua=ua,
-                        headers={"Cookie": cookie},
-                        proxies=get_chain_runtime_config_snapshot().proxy if proxy else None,
-                        timeout=timeout or 30,
-                    )
-                else:
-                    res = http_port.post(
-                        url=recipe.url,
-                        data=recipe.params,
-                        cookie=cookie,
-                        ua=ua,
-                        proxies=get_chain_runtime_config_snapshot().proxy if proxy else None,
-                        timeout=timeout or 30,
-                    )
-                if res is not None and res.status_code == 200:
-                    html_text = res.text
-                elif res is not None:
-                    return "", f"获取 {url} RSS链接失败，错误码：{res.status_code}，错误原因：{res.reason}"
-                else:
-                    return "", f"获取RSS链接失败：无法连接 {url} "
-
+            html_text, message = self._fetch_rss_page(
+                http_port, browser_port, recipe, url, cookie, ua, proxy, timeout, render,
+            )
+            if message:
+                return "", message
             if html_text:
                 rss_link = self._extract_rss_link(html_text, recipe)
                 if rss_link:

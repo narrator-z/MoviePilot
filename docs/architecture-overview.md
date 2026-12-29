@@ -379,14 +379,18 @@ flowchart TB
     M2["模块 B"]
 
     Entry --> C --> Base
-    Base -->|先查询插件实现| P
+    Base -->|开放能力先查询插件实现| P
     Base --> MM
     MM --> M1
     MM --> M2
 ```
 
 - `run_module("method_name", **kwargs)` 与异步入口按契约分发：首个非空、列表/映射合并、
-  管道传递或广播等规则由具体方法决定；插件同名实现优先，保留既有短路与返回语义。
+  管道传递或广播等规则由具体方法决定。开放给插件的能力默认优先查询同名插件实现。
+- 媒体库的浏览、搜索、已看和进度通过媒体服务器链调用模块。成员请求只在本次调用期间绑定身份，
+  后台同步使用单独的作用域。明确指定 MoviePilot Local 时，同步和异步分发都只调用
+  LocalMediaModule。成员视图和旧链接的来源解析只由宿主处理。模块停用、授权撤销或条目不存在时，
+  不会继续查找同名服务。未指定来源的聚合搜索仍会查询其他已启用的媒体服务器。
 - `runtime/extensions/module/contracts.py` 为宿主已观察到的方法提供显式参数与返回合同；兼容期只诊断
   旧插件签名差异，不改变插件优先级、短路和自由返回语义。
 - 大型稳定 Chain 使用同名目录包治理：包根只保留稳定公开类，Facade 只组合职责 owner；
@@ -412,13 +416,13 @@ flowchart TB
 
 架构基线中的 consumer 表示宿主源码中可静态证明的注册点，不是运行时 listener 实例数。
 collector 只接受 canonical `eventmanager`、`EventManager()` 及其有限别名，忽略其他对象的同名
-`register`/`add_event_listener`；当前宿主有 18 个静态注册点，另保留 1 个由工作流配置驱动的
+`register`/`add_event_listener`；当前宿主有 21 个静态注册点，另保留 1 个由工作流配置驱动的
 真实动态注册。`app/plugins/**` 插件副本不进入宿主事实。
 
-生产者与消费者共用 `scripts/architecture/event_facts.py` 这一份逐调用事实源。当前宿主有 79 个
-生产调用，其中 77 个静态解析为 79 个事件引用，`Command.send_plugin_event` 的插件事件类型和
-`dispatch_event_handler` 的持久事件恢复类型保持动态；后者只接受 `DURABLE_EVENT_TOPICS`
-登记的事件。20 个消费注册中 19 个静态、1 个动态。生成的
+生产者与消费者共用 `scripts/architecture/event_facts.py` 这一份逐调用事实源。当前宿主有 86 个
+生产调用，其中 84 个静态解析为 88 个事件引用。`Command.send_plugin_event` 的插件事件类型和
+`dispatch_event_handler` 的持久事件恢复类型保持动态。后者只接受 `DURABLE_EVENT_TOPICS`
+登记的事件。22 个消费注册中 21 个静态、1 个动态。本地媒体库通过视频和音乐整理完成事件校准分库索引。生成的
 `runtime-contract-baseline.json` 保存 line-free 事实、数量和枚举索引；人工维护的
 `runtime-contract-policy.json` 只批准 consumer 的精确 fingerprint、owner 和理由，任何新增、替换、
 重复或陈旧项都会失败，`--write-host` 不会改写该 policy。
@@ -850,14 +854,14 @@ flowchart LR
 
 | 指标 | 当前值 |
 |---|---:|
-| Python 模块 | 1282 |
-| 内部导入边 | 11,641 |
+| Python 模块 | 1305 |
+| 内部导入边 | 11,897 |
 | 非平凡 SCC | 1（29 个模块的 TMDB vendor 精确 containment） |
 | Application / Chain 具体 Adapter 直连 | 0 / 0 |
 | Direct egress | 52（精确 policy 准入，Application / Chain 均为 0；本知识 Adapter 仍复用宿主 HTTP 层） |
-| Module Contract V2 spec | 256（其中 229 个方法进入 `run_module` 观察面） |
-| Event Contract | 55 |
-| Event producer / consumer | 79（77 静态、2 动态）/ 20（19 静态、1 动态） |
+| Module Contract V2 spec | 260（其中 230 个方法进入 `run_module` 观察面） |
+| Event Contract | 61 |
+| Event producer / consumer | 86（84 静态、2 动态）/ 22（21 静态、1 动态） |
 | Model/Oper 自动事务与自建 Session | 0 |
 | 组合根外 `SystemConfigOper()` | 0 |
 
